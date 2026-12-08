@@ -139,6 +139,255 @@ export function inspectWemBuffer(buf: Buffer, totalByteLength?: number): WemHead
   };
 }
 
+export interface WwiseStreamDetection {
+  isWwise: boolean;
+  info: WemHeaderInfo;
+  reason?: string;
+}
+
+const MS_EXTENSIBLE_GUID_TAIL = Buffer.from([
+  0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+]);
+
+const WWISE_EXCLUSIVE_FORMAT_TAGS = new Set([
+  0xffff, // Wwise Vorbis
+  0x8311, // Wwise PTADPCM
+  0x3039, // Wwise Opus NX
+  0x3040, // Wwise Opus
+  0x3041, // WEM Opus
+  0xaac0, // Wwise AAC
+  0xfff0, // Wwise DSP
+  0xfffb, // Wwise HEVAG
+  0xfffc, // Wwise ATRAC9
+  0x0165, // Wwise XMA2
+  0x0166, // Wwise XMA2 (fmt)
+]);
+
+const WWISE_EXCLUSIVE_CHUNKS = new Set(['vorb', 'akd ', 'XMA2', 'WiiH']);
+
+function hasMsExtensibleGuidTail(buf: Buffer, guidOffset: number): boolean {
+  if (guidOffset + 16 > buf.length) return false;
+  return buf.subarray(guidOffset + 4, guidOffset + 16).equals(MS_EXTENSIBLE_GUID_TAIL);
+}
+
+/**
+ * Distinguishes Wwise RIFF/RIFX streams (including ones saved with a `.wav` extension
+ * by wavescan.bms, bnkextr, or QuickBMS) from standard RIFF WAV files.
+ */
+export function isWwiseStreamBuffer(buf: Buffer, fileExt?: string): WwiseStreamDetection {
+  const info = inspectWemBuffer(buf, buf.length);
+  if (buf.length < 16) return { isWwise: false, info };
+
+  const magic = buf.toString('ascii', 0, 4);
+  const riffType = buf.toString('ascii', 8, 12);
+  if ((magic !== 'RIFF' && magic !== 'RIFX') || (riffType !== 'WAVE' && riffType !== 'XWMA')) {
+    return { isWwise: false, info };
+  }
+
+  const le = magic === 'RIFF';
+  if (fileExt?.toLowerCase() === '.wem') {
+    return { isWwise: true, info, reason: 'wem-extension' };
+  }
+  if (riffType === 'XWMA') {
+    return { isWwise: true, info, reason: 'wwise-xwma' };
+  }
+
+  let fmtSize = 0;
+  let fmtBodyStart = -1;
+  let formatTag = 0;
+  let channels = 0;
+  let blockAlign = 0;
+  let bitsPerSample = 0;
+  let cbSize = 0;
+
+  let pos = 12;
+  while (pos + 8 <= buf.length) {
+    const chunkId = buf.toString('ascii', pos, pos + 4);
+    const chunkSize = readU32(buf, pos + 4, le);
+    const bodyStart = pos + 8;
+
+    if (WWISE_EXCLUSIVE_CHUNKS.has(chunkId)) {
+      return { isWwise: true, info, reason: `chunk:${chunkId.trim()}` };
+    }
+
+    if (chunkId === 'fmt ' && bodyStart + 16 <= buf.length) {
+      fmtSize = chunkSize;
+      fmtBodyStart = bodyStart;
+      formatTag = readU16(buf, bodyStart, le);
+      channels = readU16(buf, bodyStart + 2, le);
+      blockAlign = readU16(buf, bodyStart + 12, le);
+      bitsPerSample = readU16(buf, bodyStart + 14, le);
+      if (chunkSize >= 18 && bodyStart + 18 <= buf.length) {
+        cbSize = readU16(buf, bodyStart + 16, le);
+      }
+    } else if (chunkId === 'data') {
+      break;
+    }
+
+    const nextPos = bodyStart + chunkSize + (chunkSize & 1);
+    if (nextPos <= pos) break;
+    pos = nextPos;
+  }
+
+  if (fmtBodyStart < 0) {
+    return { isWwise: false, info };
+  }
+
+  if (WWISE_EXCLUSIVE_FORMAT_TAGS.has(formatTag)) {
+    return { isWwise: true, info, reason: `formatTag:0x${formatTag.toString(16)}` };
+  }
+
+  // Wwise Authoring PCM uses 0xFFFE with a 24-byte fmt chunk (cbSize = 6) and no 16-byte SubFormat GUID.
+  // Standard Microsoft WAVE_FORMAT_EXTENSIBLE always has fmtSize >= 40, cbSize >= 22, and the MS GUID tail.
+  if (formatTag === 0xfffe) {
+    const isStandardExtensible =
+      le && fmtSize >= 40 && cbSize >= 22 && hasMsExtensibleGuidTail(buf, fmtBodyStart + 24);
+    if (!isStandardExtensible) {
+      return { isWwise: true, info, reason: 'wwise-pcm-0xfffe' };
+    }
+  }
+
+  // Wwise reuses 0x0002 (MS-ADPCM in standard WAV) for Wwise IMA ADPCM, DSP, or Switch PTADPCM.
+  // Standard MS-ADPCM has cbSize = 32 (fmtSize = 50, 7 predictor pairs) and blockAlign != 36 * channels.
+  if (formatTag === 0x0002) {
+    const isWwiseIma =
+      bitsPerSample === 4 &&
+      channels > 0 &&
+      blockAlign === 0x24 * channels &&
+      (fmtSize === 0x14 || fmtSize === 0x18 || fmtSize === 0x28);
+    const isWwisePtAdpcm = channels > 0 && blockAlign === 0x104 * channels;
+    const isWwiseDsp = channels > 0 && cbSize === 0x0c + channels * 0x2e;
+    if (isWwiseIma || isWwisePtAdpcm || isWwiseDsp || !le) {
+      return { isWwise: true, info, reason: 'wwise-adpcm-0x0002' };
+    }
+  }
+
+  // 0x0069 is older Wwise / Xbox IMA ADPCM, decoded accurately by vgmstream.
+  if (formatTag === 0x0069) {
+    return { isWwise: true, info, reason: 'wwise-ima-0x0069' };
+  }
+
+  // Big-endian RIFX Wwise XWMA
+  if (!le && (formatTag === 0x0161 || formatTag === 0x0162)) {
+    return { isWwise: true, info, reason: 'wwise-rifx-xwma' };
+  }
+
+  return { isWwise: false, info };
+}
+
+
+/**
+ * Inspects a little-endian RIFF WAV header to check whether it uses 32-bit or 64-bit IEEE float samples.
+ */
+export function isIeeeFloatWavHeader(buf: Buffer): boolean {
+  if (
+    buf.length < 28 ||
+    buf.toString('ascii', 0, 4) !== 'RIFF' ||
+    buf.toString('ascii', 8, 12) !== 'WAVE'
+  ) {
+    return false;
+  }
+  let pos = 12;
+  while (pos + 8 <= buf.length) {
+    const id = buf.toString('ascii', pos, pos + 4);
+    const size = buf.readUInt32LE(pos + 4);
+    const start = pos + 8;
+    if (id === 'fmt ' && start + 16 <= buf.length) {
+      const fmtTag = buf.readUInt16LE(start);
+      const bitsPerSample = buf.readUInt16LE(start + 14);
+      if (bitsPerSample !== 32 && bitsPerSample !== 64) return false;
+      if (fmtTag === 0x0003) return true;
+      if (fmtTag === 0xfffe && size >= 40 && start + 40 <= buf.length) {
+        const subFormatTag = buf.readUInt16LE(start + 24);
+        return subFormatTag === 0x0003 && hasMsExtensibleGuidTail(buf, start + 24);
+      }
+      return false;
+    }
+    const next = start + size + (size & 1);
+    if (next <= pos) break;
+    pos = next;
+  }
+  return false;
+}
+
+/**
+ * Sanitizes an IEEE float WAV buffer when it contains non-finite values (NaN/Infinity) or
+ * unnormalized sample peaks > 1.0 (e.g., hot DAW bounces or int16-scaled float exports),
+ * which would otherwise clip into severe static distortion when converted to 16-bit PCM.
+ * Returns null if the buffer is not IEEE float or is already cleanly within [-1.0, 1.0].
+ */
+export function sanitizeFloatWavBuffer(buf: Buffer): Buffer | null {
+  if (!isIeeeFloatWavHeader(buf)) return null;
+
+  let bitsPerSample = 0;
+  let dataStart = -1;
+  let dataEnd = -1;
+
+  let pos = 12;
+  while (pos + 8 <= buf.length) {
+    const id = buf.toString('ascii', pos, pos + 4);
+    const size = buf.readUInt32LE(pos + 4);
+    const start = pos + 8;
+    if (id === 'fmt ' && start + 16 <= buf.length) {
+      bitsPerSample = buf.readUInt16LE(start + 14);
+    } else if (id === 'data') {
+      dataStart = start;
+      dataEnd = Math.min(buf.length, start + size);
+      break;
+    }
+    const next = start + size + (size & 1);
+    if (next <= pos) break;
+    pos = next;
+  }
+
+  if (dataStart < 0 || (bitsPerSample !== 32 && bitsPerSample !== 64)) return null;
+
+  const stride = bitsPerSample / 8;
+  const sampleCount = Math.floor((dataEnd - dataStart) / stride);
+  if (sampleCount <= 0) return null;
+
+  let maxAbs = 0;
+  let hasNonFinite = false;
+
+  for (let i = 0; i < sampleCount; i++) {
+    const off = dataStart + i * stride;
+    const val = stride === 4 ? buf.readFloatLE(off) : buf.readDoubleLE(off);
+    if (!Number.isFinite(val)) {
+      hasNonFinite = true;
+      continue;
+    }
+    const abs = Math.abs(val);
+    if (abs > maxAbs) maxAbs = abs;
+  }
+
+  if (!hasNonFinite && maxAbs <= 1.0) {
+    return null;
+  }
+
+  const out = Buffer.from(buf);
+  const scale = maxAbs > 1.0 ? 0.999 / maxAbs : 1.0;
+
+  for (let i = 0; i < sampleCount; i++) {
+    const off = dataStart + i * stride;
+    const val = stride === 4 ? out.readFloatLE(off) : out.readDoubleLE(off);
+    const fixed = Number.isFinite(val) ? val * scale : 0;
+    if (stride === 4) out.writeFloatLE(fixed, off);
+    else out.writeDoubleLE(fixed, off);
+  }
+
+  return out;
+}
+
+const WWISE_CHANNEL_MASKS: Record<number, number> = {
+  1: 0x04,
+  2: 0x03,
+  3: 0x07,
+  4: 0x33,
+  5: 0x37,
+  6: 0x3f,
+  8: 0x63f,
+};
+
 export function buildWwisePcmWem(pcmWav: Buffer): Buffer {
   if (pcmWav.length < 44 || pcmWav.toString('ascii', 0, 4) !== 'RIFF') {
     throw new Error('Input must be a valid RIFF PCM WAV file.');
@@ -174,7 +423,7 @@ export function buildWwisePcmWem(pcmWav: Buffer): Buffer {
 
   const blockAlign = channels * (bitsPerSample / 8);
   const avgBytesPerSec = sampleRate * blockAlign;
-  const channelMask = channels === 1 ? 0x04 : channels === 6 ? 0x3f : 0x03;
+  const channelMask = WWISE_CHANNEL_MASKS[channels] ?? 0x03;
 
   const fmtChunk = Buffer.alloc(32);
   fmtChunk.write('fmt ', 0, 'ascii');

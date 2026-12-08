@@ -3,6 +3,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { ENCODE_PROFILES, EncodeProfileId } from '../../shared/types';
 import { ResolvedTools } from './toolPaths';
+import { normalizeAudioFileToPcmWav } from './audioDecoder';
 import { buildWwisePcmWem, inspectWemBuffer } from './wemInspector';
 
 function execFileAsync(
@@ -99,21 +100,12 @@ export function buildWsourcesXml(
 async function normalizeToPcmWav(
   inputPath: string,
   outWavPath: string,
-  tools: ResolvedTools
+  tools: ResolvedTools,
+  tempDir: string
 ): Promise<void> {
-  await execFileAsync(tools.ffmpeg, [
-    '-y',
-    '-hide_banner',
-    '-loglevel',
-    'error',
-    '-i',
-    inputPath,
-    '-acodec',
-    'pcm_s16le',
-    '-ar',
-    '48000',
-    outWavPath,
-  ]);
+  await normalizeAudioFileToPcmWav(inputPath, outWavPath, tools, tempDir, {
+    sampleRate: 48000,
+  });
 }
 
 async function ensureWwiseTemplateProject(
@@ -203,12 +195,13 @@ export async function encodeBatchToWem(
   fs.mkdirSync(stageWemDir, { recursive: true });
 
   const stagedFiles: Array<{ key: string; relWav: string; absWav: string; baseName: string }> = [];
+  const normalizeTmpDir = path.join(workDir, 'norm_tmp');
   for (let i = 0; i < needsEncoding.length; i++) {
     const item = needsEncoding[i];
     const baseName = `track_${i}`;
     const relWav = `${baseName}.wav`;
     const absWav = path.join(stageWavDir, relWav);
-    await normalizeToPcmWav(item.inputPath, absWav, tools);
+    await normalizeToPcmWav(item.inputPath, absWav, tools, normalizeTmpDir);
     stagedFiles.push({ key: item.key, relWav, absWav, baseName });
   }
 
