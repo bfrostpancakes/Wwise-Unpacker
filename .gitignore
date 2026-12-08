@@ -41,3 +41,11 @@ $RECYCLE.BIN/
 Network Trash Folder
 Temporary Items
 .apdisk
+
+# Electron UI build artifacts
+ui/node_modules/
+ui/dist/
+ui/dist-electron/
+ui/release/
+Tools/WwiseTemplate/
+
