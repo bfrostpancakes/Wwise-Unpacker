@@ -29,6 +29,7 @@ export interface WwiseStudioApi {
   unpackEntries: (req: UnpackRequest) => Promise<UnpackResult>;
   packArchive: (req: PackRequest) => Promise<PackResult>;
   convertStandaloneToWem: (req: StandaloneConvertRequest) => Promise<StandaloneConvertResult>;
+  getFileSize: (targetPath: string) => Promise<number>;
   openInExplorer: (targetPath: string) => Promise<void>;
   onProgress: (cb: (event: JobProgressEvent) => void) => () => void;
 }

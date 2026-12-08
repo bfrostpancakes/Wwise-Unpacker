@@ -30,6 +30,7 @@ export interface WwiseStudioApi {
   unpackEntries: (req: UnpackRequest) => Promise<UnpackResult>;
   packArchive: (req: PackRequest) => Promise<PackResult>;
   convertStandaloneToWem: (req: StandaloneConvertRequest) => Promise<StandaloneConvertResult>;
+  getFileSize: (targetPath: string) => Promise<number>;
   openInExplorer: (targetPath: string) => Promise<void>;
   onProgress: (cb: (event: JobProgressEvent) => void) => () => void;
 }
@@ -49,6 +50,7 @@ const api: WwiseStudioApi = {
   unpackEntries: (req) => ipcRenderer.invoke('archive:unpack', req),
   packArchive: (req) => ipcRenderer.invoke('archive:pack', req),
   convertStandaloneToWem: (req) => ipcRenderer.invoke('audio:convert-wem', req),
+  getFileSize: (targetPath) => ipcRenderer.invoke('fs:file-size', targetPath),
   openInExplorer: (targetPath) => ipcRenderer.invoke('shell:open-path', targetPath),
   onProgress: (cb) => {
     const listener = (_evt: Electron.IpcRendererEvent, data: JobProgressEvent) => cb(data);

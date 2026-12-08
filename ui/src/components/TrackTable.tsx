@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, ArrowUpDown, Search } from 'lucide-react';
 import { AudioEntry } from '../../shared/types';
 import { TrackRow } from './TrackRow';
@@ -12,6 +12,7 @@ interface TrackTableProps {
   onToggleSelect: (uid: string) => void;
   onToggleSelectAll: (uids: string[], checked: boolean) => void;
   onPlayEntry: (entry: AudioEntry) => void;
+  onRowDragActiveChange?: (active: boolean) => void;
   onDropReplacementOnRow: (
     entry: AudioEntry,
     filePath: string,
@@ -32,6 +33,7 @@ export const TrackTable: React.FC<TrackTableProps> = ({
   onToggleSelect,
   onToggleSelectAll,
   onPlayEntry,
+  onRowDragActiveChange,
   onDropReplacementOnRow,
   onPickReplacementForRow,
   onClearReplacement,
@@ -44,6 +46,23 @@ export const TrackTable: React.FC<TrackTableProps> = ({
   const [dragOverUid, setDragOverUid] = useState<string | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const containerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    onRowDragActiveChange?.(dragOverUid !== null);
+  }, [dragOverUid, onRowDragActiveChange]);
+
+  useEffect(() => {
+    const clearRowDrag = () => setDragOverUid(null);
+    window.addEventListener('drop', clearRowDrag, true);
+    window.addEventListener('dragend', clearRowDrag, true);
+    window.addEventListener('blur', clearRowDrag);
+    return () => {
+      window.removeEventListener('drop', clearRowDrag, true);
+      window.removeEventListener('dragend', clearRowDrag, true);
+      window.removeEventListener('blur', clearRowDrag);
+      onRowDragActiveChange?.(false);
+    };
+  }, [onRowDragActiveChange]);
 
   const languages = useMemo(
     () => Array.from(new Set(entries.map((e) => e.language))).sort(),
