@@ -15,9 +15,19 @@ import { TrackTable } from './components/TrackTable';
 import { AudioPlayerBar } from './components/AudioPlayerBar';
 import { SettingsModal } from './components/SettingsModal';
 import { PackModal } from './components/PackModal';
+import { OverwriteConfirmModal } from './components/OverwriteConfirmModal';
 import { WemConverterView } from './components/WemConverterView';
 import { HeroDropzone } from './components/HeroDropzone';
 import { ToastMessage, ToastStack } from './components/ToastStack';
+import {
+  createPendingReplacement,
+  enqueueOverwriteItems,
+  isFileDragEvent,
+  OverwriteBatchState,
+  OverwriteDecision,
+  PendingReplacement,
+  resolveOverwriteDecision,
+} from './replacementFlow';
 
 export default function App() {
   const [tab, setTab] = useState<'archives' | 'converter'>('archives');
@@ -36,9 +46,19 @@ export default function App() {
   const [progress, setProgress] = useState<JobProgressEvent | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [showPackModal, setShowPackModal] = useState(false);
+  const [overwriteBatch, setOverwriteBatch] = useState<OverwriteBatchState | null>(null);
   const [globalDragging, setGlobalDragging] = useState(false);
+  const [rowDragActive, setRowDragActive] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const dragDepthRef = useRef(0);
+  const archivesRef = useRef<LoadedArchive[]>(archives);
+  archivesRef.current = archives;
+
+  const resetDragState = useCallback(() => {
+    dragDepthRef.current = 0;
+    setGlobalDragging(false);
+    setRowDragActive(false);
+  }, []);
 
   const pushToast = useCallback(
     (kind: ToastMessage['kind'], text: string, openPath?: string) => {
@@ -53,6 +73,22 @@ export default function App() {
     window.wwiseApi.getToolStatus().then(setToolStatus).catch(() => {});
     return window.wwiseApi.onProgress((evt) => setProgress(evt.done ? null : evt));
   }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') resetDragState();
+    };
+    window.addEventListener('drop', resetDragState, true);
+    window.addEventListener('dragend', resetDragState, true);
+    window.addEventListener('blur', resetDragState);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('drop', resetDragState, true);
+      window.removeEventListener('dragend', resetDragState, true);
+      window.removeEventListener('blur', resetDragState);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [resetDragState]);
 
   const activeArchive = useMemo(
     () => archives.find((a) => a.id === activeArchiveId) ?? null,
@@ -78,12 +114,14 @@ export default function App() {
       if (paths.length === 0) return;
       try {
         const res = await window.wwiseApi.openPaths(paths);
+        let mergedArchives = archivesRef.current;
+
         if (res.archives.length > 0) {
-          setArchives((prev) => {
-            const map = new Map(prev.map((a) => [a.id, a]));
-            for (const a of res.archives) map.set(a.id, a);
-            return Array.from(map.values());
-          });
+          const map = new Map(archivesRef.current.map((a) => [a.id, a]));
+          for (const a of res.archives) map.set(a.id, a);
+          mergedArchives = Array.from(map.values());
+          archivesRef.current = mergedArchives;
+          setArchives(mergedArchives);
           setActiveArchiveId(res.archives[res.archives.length - 1].id);
           setTab('archives');
           const count = res.archives.reduce((s, a) => s + a.entries.length, 0);
@@ -91,23 +129,23 @@ export default function App() {
         }
 
         if (res.matchedReplacements.length > 0) {
-          setArchives((prev) =>
-            prev.map((arch) => ({
-              ...arch,
-              entries: arch.entries.map((entry) => {
-                const match = res.matchedReplacements.find((m) => m.entryUid === entry.uid);
-                return match
-                  ? {
-                      ...entry,
-                      replacementPath: match.sourcePath,
-                      replacementName: match.sourceName,
-                      replacementSize: match.sourceSize,
-                    }
-                  : entry;
-              }),
-            }))
-          );
-          pushToast('ok', `Auto-matched ${res.matchedReplacements.length} replacement track(s) by Wwise ID.`);
+          const entryLookup = new Map<string, AudioEntry>();
+          for (const arch of mergedArchives) {
+            for (const entry of arch.entries) {
+              entryLookup.set(entry.uid, entry);
+            }
+          }
+          const pending: PendingReplacement[] = [];
+          for (const match of res.matchedReplacements) {
+            const entry = entryLookup.get(match.entryUid);
+            if (!entry) continue;
+            pending.push(
+              createPendingReplacement(entry, match.sourcePath, match.sourceName, match.sourceSize)
+            );
+          }
+          if (pending.length > 0) {
+            setOverwriteBatch((prev) => enqueueOverwriteItems(prev, pending));
+          }
         }
 
         for (const u of res.unmatchedFiles.slice(0, 3)) {
@@ -137,25 +175,89 @@ export default function App() {
     }
   }, []);
 
-  const setEntryReplacement = useCallback(
-    (archiveId: string, entryUid: string, filePath: string, fileName: string, fileSize: number) => {
+  const applyReplacements = useCallback(
+    (items: PendingReplacement[]) => {
+      if (items.length === 0) return;
+      const byUid = new Map(items.map((item) => [item.entryUid, item]));
       setArchives((prev) =>
-        prev.map((a) =>
-          a.id !== archiveId
-            ? a
-            : {
-                ...a,
-                entries: a.entries.map((e) =>
-                  e.uid !== entryUid
-                    ? e
-                    : { ...e, replacementPath: filePath, replacementName: fileName, replacementSize: fileSize }
-                ),
-              }
-        )
+        prev.map((a) => {
+          let changed = false;
+          const entries = a.entries.map((e) => {
+            const rep = byUid.get(e.uid);
+            if (!rep) return e;
+            changed = true;
+            return {
+              ...e,
+              replacementPath: rep.sourcePath,
+              replacementName: rep.sourceName,
+              replacementSize: rep.sourceSize,
+            };
+          });
+          return changed ? { ...a, entries } : a;
+        })
       );
-      pushToast('info', `Queued "${fileName}" as replacement.`);
+
+      if (activeEntryUid && previewSource === 'replacement') {
+        const updated = byUid.get(activeEntryUid);
+        if (updated) {
+          const currentEntry = archivesRef.current
+            .flatMap((a) => a.entries)
+            .find((e) => e.uid === activeEntryUid);
+          if (currentEntry) {
+            void loadPreview(
+              {
+                ...currentEntry,
+                replacementPath: updated.sourcePath,
+                replacementName: updated.sourceName,
+                replacementSize: updated.sourceSize,
+              },
+              'replacement'
+            );
+          }
+        }
+      }
     },
-    [pushToast]
+    [activeEntryUid, previewSource, loadPreview]
+  );
+
+  const requestEntryReplacement = useCallback(
+    (entry: AudioEntry, filePath: string, fileName: string, fileSize: number) => {
+      const pending = createPendingReplacement(entry, filePath, fileName, fileSize);
+      setOverwriteBatch((prev) => enqueueOverwriteItems(prev, [pending]));
+    },
+    []
+  );
+
+  const handleOverwriteDecision = useCallback(
+    (decision: OverwriteDecision) => {
+      if (!overwriteBatch) return;
+      const resolution = resolveOverwriteDecision(overwriteBatch, decision);
+      setOverwriteBatch(resolution.nextState);
+
+      if (resolution.toApply.length > 0) {
+        applyReplacements(resolution.toApply);
+      }
+
+      if (resolution.completedSummary) {
+        const { appliedCount, skippedCount, totalCount, lastApplied, lastSkipped } =
+          resolution.completedSummary;
+        if (appliedCount > 0) {
+          if (totalCount === 1 && lastApplied) {
+            pushToast('info', `Queued "${lastApplied.sourceName}" as replacement.`);
+          } else {
+            const skipNote = skippedCount > 0 ? ` (${skippedCount} skipped)` : '';
+            pushToast('ok', `Queued ${appliedCount} replacement track(s)${skipNote}.`);
+          }
+        } else if (skippedCount > 0) {
+          if (totalCount === 1 && lastSkipped) {
+            pushToast('info', `Kept existing audio for track ${lastSkipped.entryId}.`);
+          } else {
+            pushToast('info', `Overwrite cancelled (${skippedCount} track(s) unchanged).`);
+          }
+        }
+      }
+    },
+    [overwriteBatch, applyReplacements, pushToast]
   );
 
   const clearEntryReplacement = useCallback((entryUid: string) => {
@@ -240,27 +342,41 @@ export default function App() {
     const picked = await window.wwiseApi.pickFiles('audio');
     if (!picked[0]) return;
     const fp = picked[0];
-    setEntryReplacement(entry.archiveId, entry.uid, fp, fp.split(/[\\/]/).pop() || fp, 0);
+    const size = await window.wwiseApi.getFileSize(fp).catch(() => 0);
+    requestEntryReplacement(entry, fp, fp.split(/[\\/]/).pop() || fp, size);
   };
+
+  const currentOverwriteItem = overwriteBatch ? overwriteBatch.queue[overwriteBatch.index] ?? null : null;
 
   return (
     <div
       className="app-shell"
       onDragEnter={(e) => {
+        if (!isFileDragEvent(e.dataTransfer?.types)) return;
         e.preventDefault();
         dragDepthRef.current += 1;
         setGlobalDragging(true);
       }}
-      onDragOver={(e) => e.preventDefault()}
+      onDragOver={(e) => {
+        if (!isFileDragEvent(e.dataTransfer?.types)) return;
+        e.preventDefault();
+      }}
       onDragLeave={(e) => {
         e.preventDefault();
+        const related = e.relatedTarget as Node | null;
+        if (!related || !e.currentTarget.contains(related)) {
+          resetDragState();
+          return;
+        }
         dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
-        if (dragDepthRef.current === 0) setGlobalDragging(false);
+        if (dragDepthRef.current === 0) resetDragState();
+      }}
+      onDropCapture={() => {
+        resetDragState();
       }}
       onDrop={(e) => {
         e.preventDefault();
-        dragDepthRef.current = 0;
-        setGlobalDragging(false);
+        resetDragState();
         const paths = Array.from(e.dataTransfer.files)
           .map((f) => window.wwiseApi.getPathForFile(f))
           .filter(Boolean);
@@ -347,8 +463,9 @@ export default function App() {
                   onPlayEntry={(entry) =>
                     loadPreview(entry, entry.replacementPath ? 'replacement' : 'original')
                   }
+                  onRowDragActiveChange={setRowDragActive}
                   onDropReplacementOnRow={(entry, fp, name, size) =>
-                    setEntryReplacement(entry.archiveId, entry.uid, fp, name, size)
+                    requestEntryReplacement(entry, fp, name, size)
                   }
                   onPickReplacementForRow={handlePickRowReplacement}
                   onClearReplacement={clearEntryReplacement}
@@ -370,7 +487,7 @@ export default function App() {
         onSwitchSource={(mode) => activeEntry && loadPreview(activeEntry, mode)}
       />
 
-      {globalDragging && (
+      {globalDragging && tab === 'archives' && !rowDragActive && (
         <div className="drag-overlay">
           <Upload size={44} className="text-accent" />
           <h2>Drop .PCK, .BNK, .WEM or Replacement Audio Folder</h2>
@@ -378,6 +495,15 @@ export default function App() {
             Containers open immediately; audio files named by Wwise ID auto-match loaded tracks.
           </p>
         </div>
+      )}
+
+      {currentOverwriteItem && overwriteBatch && (
+        <OverwriteConfirmModal
+          item={currentOverwriteItem}
+          currentIndex={overwriteBatch.index}
+          totalCount={overwriteBatch.queue.length}
+          onDecision={handleOverwriteDecision}
+        />
       )}
 
       {showSettings && (

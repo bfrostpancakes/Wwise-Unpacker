@@ -2,6 +2,7 @@ import React from 'react';
 import { Play, RotateCcw, Replace } from 'lucide-react';
 import { AudioEntry } from '../../shared/types';
 import { codecLabel, formatBytes, formatDuration } from '../formatters';
+import { canAcceptRowDragOver, isSingleRowReplacementDrop } from '../replacementFlow';
 
 interface TrackRowProps {
   entry: AudioEntry;
@@ -46,19 +47,22 @@ export const TrackRow: React.FC<TrackRowProps> = React.memo(
         ].join(' ')}
         style={{ height: rowHeight }}
         onDragOver={(e) => {
-          if (!canRepack) return;
+          if (!canRepack || !canAcceptRowDragOver(e.dataTransfer)) return;
           e.preventDefault();
           e.stopPropagation();
           onDragOver(entry.uid);
         }}
-        onDragLeave={() => onDragLeave(entry.uid)}
+        onDragLeave={(e) => {
+          const related = e.relatedTarget as Node | null;
+          if (related && e.currentTarget.contains(related)) return;
+          onDragLeave(entry.uid);
+        }}
         onDrop={(e) => {
-          if (!canRepack) return;
+          onDragLeave(entry.uid);
+          if (!canRepack || !isSingleRowReplacementDrop(e.dataTransfer.files)) return;
           e.preventDefault();
           e.stopPropagation();
-          onDragLeave(entry.uid);
-          const file = e.dataTransfer.files?.[0];
-          if (!file) return;
+          const file = e.dataTransfer.files[0];
           const fp = window.wwiseApi.getPathForFile(file);
           if (fp) onDropFile(entry, fp, file.name, file.size);
         }}

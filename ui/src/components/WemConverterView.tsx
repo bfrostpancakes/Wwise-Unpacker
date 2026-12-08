@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Upload, FileAudio, Trash2, PlayCircle, FolderOpen, AlertTriangle } from 'lucide-react';
 import { ENCODE_PROFILES, EncodeProfileId, ToolStatus } from '../../shared/types';
+import { isFileDragEvent } from '../replacementFlow';
 
 interface WemConverterViewProps {
   toolStatus: ToolStatus | null;
@@ -89,10 +90,15 @@ export const WemConverterView: React.FC<WemConverterViewProps> = ({
         <div
           className={`dropzone-box ${dragging ? 'dropzone-active' : ''}`}
           onDragOver={(e) => {
+            if (!isFileDragEvent(e.dataTransfer?.types)) return;
             e.preventDefault();
             setDragging(true);
           }}
-          onDragLeave={() => setDragging(false)}
+          onDragLeave={(e) => {
+            const related = e.relatedTarget as Node | null;
+            if (related && e.currentTarget.contains(related)) return;
+            setDragging(false);
+          }}
           onDrop={handleDrop}
         >
           <Upload size={28} />

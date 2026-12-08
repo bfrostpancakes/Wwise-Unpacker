@@ -195,6 +195,13 @@ app.whenReady().then(() => {
   ipcMain.handle('audio:convert-wem', (_evt, req: StandaloneConvertRequest) =>
     manager.convertStandaloneToWem(req, emitProgress)
   );
+  ipcMain.handle('fs:file-size', (_evt, targetPath: string) => {
+    try {
+      return fs.existsSync(targetPath) ? fs.statSync(targetPath).size : 0;
+    } catch {
+      return 0;
+    }
+  });
   ipcMain.handle('shell:open-path', async (_evt, targetPath: string) => {
     if (!fs.existsSync(targetPath)) return;
     const stat = fs.statSync(targetPath);
