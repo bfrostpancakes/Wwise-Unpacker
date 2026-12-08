@@ -640,9 +640,25 @@ button:disabled {
   place-items: center;
   cursor: pointer;
 }
-.btn-play-row:hover {
+.btn-play-row:hover,
+.track-active .btn-play-row {
   border-color: var(--accent);
   color: var(--accent);
+}
+.btn-play-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.kbd-hint {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-family: 'Cascadia Code', 'Consolas', monospace;
+  font-size: 10.5px;
 }
 
 .id-hex {

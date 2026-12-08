@@ -37,6 +37,10 @@ export const AudioPlayerBar: React.FC<AudioPlayerBarProps> = ({
     const audio = audioRef.current;
     setMediaError(null);
     if (!audio || !previewUrl) {
+      if (audio) {
+        audio.pause();
+        audio.currentTime = 0;
+      }
       setPlaying(false);
       setCurrentTime(0);
       setDuration(0);
@@ -119,7 +123,9 @@ export const AudioPlayerBar: React.FC<AudioPlayerBarProps> = ({
             </>
           ) : (
             <div className="player-empty">
-              Click any track row&apos;s Play button to preview audio directly inside the archive.
+              Click any track row&apos;s Play button to preview audio — then press{' '}
+              <kbd className="kbd-hint">Tab</kbd> / <kbd className="kbd-hint">Shift+Tab</kbd> to
+              step through sounds.
             </div>
           )}
         </div>

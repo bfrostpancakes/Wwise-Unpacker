@@ -75,7 +75,12 @@ export const TrackRow: React.FC<TrackRowProps> = React.memo(
           />
         </div>
         <div className="col-play">
-          <button className="btn-play-row" title="Preview audio" onClick={() => onPlay(entry)}>
+          <button
+            className="btn-play-row"
+            data-track-play-uid={entry.uid}
+            title="Preview audio (Tab: next, Shift+Tab: previous)"
+            onClick={() => onPlay(entry)}
+          >
             <Play size={13} />
           </button>
         </div>
