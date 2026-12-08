@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { inspectWemBuffer, WemHeaderInfo } from './wemInspector';
-import { parseBnkBuffer, repackBnkBuffer, BnkMediaEntry } from './bnkContainer';
+import { parseBnkFromFd, BnkMediaEntry } from './bnkContainer';
+import { BankHircGraph } from './hircParser';
 
 export interface PckFileEntry {
   index: number;
@@ -19,7 +20,10 @@ export interface PckWemEntry extends PckFileEntry {
 }
 
 export interface PckBankEntry extends PckFileEntry {
+  bankVersion: number;
   mediaEntries: BnkMediaEntry[];
+  stidNames: Map<number, string>;
+  hircGraph: BankHircGraph | null;
 }
 
 export interface ParsedPck {
@@ -167,15 +171,22 @@ export function parsePckFile(filePath: string): ParsedPck {
     };
 
     const banks: PckBankEntry[] = parseTable32(bnkTableBuf).map((b) => {
+      let bankVersion = 0;
       let mediaEntries: BnkMediaEntry[] = [];
+      let stidNames = new Map<number, string>();
+      let hircGraph: BankHircGraph | null = null;
       if (b.size >= 16 && b.byteOffset + b.size <= stat.size) {
         try {
-          mediaEntries = parseBnkBuffer(readSliceFromFd(fd, b.byteOffset, b.size)).entries;
+          const parsedBnk = parseBnkFromFd(fd, b.byteOffset, b.size);
+          bankVersion = parsedBnk.bankVersion;
+          mediaEntries = parsedBnk.entries;
+          stidNames = parsedBnk.stidNames;
+          hircGraph = parsedBnk.hircGraph;
         } catch {
           mediaEntries = [];
         }
       }
-      return { ...b, mediaEntries };
+      return { ...b, bankVersion, mediaEntries, stidNames, hircGraph };
     });
 
     const wems: PckWemEntry[] = parseTable32(wemTableBuf).map((w) => {

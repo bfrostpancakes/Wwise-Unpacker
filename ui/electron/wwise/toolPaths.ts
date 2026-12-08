@@ -11,6 +11,7 @@ export interface ResolvedTools {
   ffmpeg: string;
   quickbms: string;
   wavescanBms: string;
+  defaultWwnames: string;
 }
 
 /**
@@ -48,6 +49,7 @@ export function getResolvedTools(customToolsDir?: string): ResolvedTools {
     ffmpeg: path.join(toolsDir, 'ffmpeg.exe'),
     quickbms: path.join(toolsDir, 'quickbms.exe'),
     wavescanBms: path.join(toolsDir, 'wavescan.bms'),
+    defaultWwnames: path.join(toolsDir, 'wwnames-default.txt'),
   };
 }
 
@@ -156,7 +158,15 @@ export function discoverWwiseInstalls(extraPaths: string[] = []): WwiseCliInstal
   return installs;
 }
 
-export function getToolStatus(selectedWwisePath: string | null = null): ToolStatus {
+export interface HashDictStatusInfo {
+  entryCount: number;
+  userPaths: string[];
+}
+
+export function getToolStatus(
+  selectedWwisePath: string | null = null,
+  hashDictInfo?: HashDictStatusInfo
+): ToolStatus {
   const tools = getResolvedTools();
   const wwiseInstalls = discoverWwiseInstalls(selectedWwisePath ? [selectedWwisePath] : []);
   const effectiveSelected =
@@ -175,5 +185,8 @@ export function getToolStatus(selectedWwisePath: string | null = null): ToolStat
       fs.existsSync(tools.quickbms) && fs.existsSync(tools.wavescanBms),
     wwiseInstalls,
     selectedWwisePath: effectiveSelected,
+    defaultHashDictAvailable: fs.existsSync(tools.defaultWwnames),
+    hashDictEntryCount: hashDictInfo?.entryCount ?? 0,
+    userHashDictPaths: hashDictInfo?.userPaths ?? [],
   };
 }

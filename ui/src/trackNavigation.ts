@@ -22,6 +22,21 @@ export interface AdjacentTrackResult {
   index: number;
 }
 
+export type VirtualTrackRow =
+  | {
+      kind: 'header';
+      groupKey: string;
+      title: string;
+      subtitle: string;
+      count: number;
+      trackUids: string[];
+      collapsed: boolean;
+    }
+  | {
+      kind: 'track';
+      entry: AudioEntry;
+    };
+
 export interface RowScrollParams {
   rowIndex: number;
   rowHeight: number;
@@ -95,6 +110,39 @@ export function getAdjacentTrackEntry(
 
   const index = (currentIndex + step + len) % len;
   return { entry: sortedEntries[index], index };
+}
+
+/**
+ * Resolves the next (+1) or previous (-1) track inside a virtualized row array
+ * that may contain fixed-height group header rows, skipping headers and returning
+ * the exact virtual row index for scroll calculations.
+ */
+export function getAdjacentVirtualTrack(
+  rows: VirtualTrackRow[],
+  activeEntryUid: string | null,
+  step: 1 | -1
+): AdjacentTrackResult | null {
+  const trackIndices: number[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    if (rows[i].kind === 'track') trackIndices.push(i);
+  }
+  const len = trackIndices.length;
+  if (len === 0) return null;
+
+  const currentPos = activeEntryUid
+    ? trackIndices.findIndex((rowIdx) => {
+        const r = rows[rowIdx];
+        return r.kind === 'track' && r.entry.uid === activeEntryUid;
+      })
+    : -1;
+
+  const targetPos =
+    currentPos === -1 ? (step === 1 ? 0 : len - 1) : (currentPos + step + len) % len;
+  const virtualIndex = trackIndices[targetPos];
+  const targetRow = rows[virtualIndex];
+  if (targetRow.kind !== 'track') return null;
+
+  return { entry: targetRow.entry, index: virtualIndex };
 }
 
 /**

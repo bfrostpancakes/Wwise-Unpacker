@@ -99,4 +99,31 @@ describe('trackSorting', () => {
     expect(sortAudioEntries(sample, 'codec', 'asc').map((e) => e.id)).toEqual([100, 200, 300]);
     expect(sortAudioEntries(sample, 'modified', 'desc').map((e) => e.id)[0]).toBe(100);
   });
+
+  it('sorts by Wwise context, channels, and acoustic crest while pinning missing values to bottom', () => {
+    const rich: AudioEntry[] = [
+      makeEntry({
+        id: 1,
+        channels: 2,
+        wwiseContext: { eventNames: ['Play_Sword_Swing'], bankName: 'Combat' },
+        acousticProfile: { peakDb: -2, rmsDb: -10, crestDb: 8.0, attackRatio: 0.4, tag: 'general' },
+      }),
+      makeEntry({
+        id: 2,
+        channels: 1,
+        wwiseContext: { eventNames: ['Play_Flintlock_Shot'], bankName: 'Weapons' },
+        acousticProfile: { peakDb: -0.5, rmsDb: -18, crestDb: 17.5, attackRatio: 0.72, tag: 'shot-impact' },
+      }),
+      makeEntry({
+        id: 3,
+        channels: 6,
+      }),
+    ];
+
+    expect(sortAudioEntries(rich, 'context', 'asc').map((e) => e.id)).toEqual([2, 1, 3]);
+    expect(sortAudioEntries(rich, 'context', 'desc').map((e) => e.id)).toEqual([1, 2, 3]);
+    expect(sortAudioEntries(rich, 'channels', 'asc').map((e) => e.id)).toEqual([2, 1, 3]);
+    expect(sortAudioEntries(rich, 'signal', 'desc').map((e) => e.id)).toEqual([2, 1, 3]);
+    expect(sortAudioEntries(rich, 'signal', 'asc').map((e) => e.id)).toEqual([1, 2, 3]);
+  });
 });

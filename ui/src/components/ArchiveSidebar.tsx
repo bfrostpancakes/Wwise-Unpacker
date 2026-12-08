@@ -64,11 +64,16 @@ export const ArchiveSidebar: React.FC<ArchiveSidebarProps> = ({
                   <span>{arch.entries.length.toLocaleString()} tracks</span>
                   <span>{formatBytes(arch.size)}</span>
                 </div>
-                {(modCount > 0 || arch.embeddedBanksCount > 0) && (
+                {(modCount > 0 || arch.embeddedBanksCount > 0 || (arch.hircStats?.eventsCount ?? 0) > 0) && (
                   <div className="archive-item-tags">
                     {arch.embeddedBanksCount > 0 && (
                       <span className="mini-tag">
                         <Layers size={11} /> {arch.embeddedBanksCount} BNKs
+                      </span>
+                    )}
+                    {arch.hircStats && arch.hircStats.eventsCount > 0 && (
+                      <span className="mini-tag mini-tag-ctx">
+                        {arch.hircStats.eventsCount} Events
                       </span>
                     )}
                     {modCount > 0 && (

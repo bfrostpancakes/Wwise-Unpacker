@@ -3,10 +3,13 @@ import { AudioEntry } from '../shared/types';
 export type SortField =
   | 'id'
   | 'cue'
+  | 'context'
   | 'language'
   | 'codec'
+  | 'channels'
   | 'duration'
   | 'size'
+  | 'signal'
   | 'modified';
 
 export type SortDirection = 'asc' | 'desc';
@@ -60,12 +63,36 @@ export function sortAudioEntries(
         break;
       }
 
+      case 'context': {
+        const contextText = (e: AudioEntry): string => {
+          const ctx = e.wwiseContext;
+          if (!ctx) return '';
+          if (ctx.eventNames?.[0]) return ctx.eventNames[0];
+          if (ctx.bankName) return ctx.bankName;
+          if (ctx.eventIds?.[0]) return `Event_${ctx.eventIds[0]}`;
+          if (ctx.parentContainerId) return `Grp_${ctx.parentContainerId}`;
+          if (ctx.bankId) return `Bank_${ctx.bankId}`;
+          return '';
+        };
+        const aText = contextText(a);
+        const bText = contextText(b);
+        if (!aText && !bText) cmp = 0;
+        else if (!aText) return 1; // Keep unlinked tracks at bottom regardless of direction
+        else if (!bText) return -1;
+        else cmp = compareStrings(aText, bText);
+        break;
+      }
+
       case 'language':
         cmp = compareStrings(a.language, b.language);
         break;
 
       case 'codec':
         cmp = compareStrings(a.codec, b.codec);
+        break;
+
+      case 'channels':
+        cmp = (a.channels || 0) - (b.channels || 0);
         break;
 
       case 'duration': {
@@ -82,6 +109,21 @@ export function sortAudioEntries(
         const aSize = a.replacementSize ?? a.size;
         const bSize = b.replacementSize ?? b.size;
         cmp = aSize - bSize;
+        break;
+      }
+
+      case 'signal': {
+        const aCrest = a.acousticProfile?.crestDb ?? null;
+        const bCrest = b.acousticProfile?.crestDb ?? null;
+        if (aCrest === null && bCrest === null) cmp = 0;
+        else if (aCrest === null) return 1; // Keep unanalyzed tracks at bottom in both asc & desc
+        else if (bCrest === null) return -1;
+        else {
+          cmp = aCrest - bCrest;
+          if (cmp === 0) {
+            cmp = (a.acousticProfile?.peakDb ?? -96) - (b.acousticProfile?.peakDb ?? -96);
+          }
+        }
         break;
       }
 

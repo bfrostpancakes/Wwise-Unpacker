@@ -1,4 +1,6 @@
+import fs from 'node:fs';
 import { inspectWemBuffer, WemHeaderInfo } from './wemInspector';
+import { BankHircGraph, parseHircChunk, parseStidChunk } from './hircParser';
 
 export interface BnkChunk {
   tag: string;
@@ -20,7 +22,11 @@ export interface ParsedBnk {
   chunks: BnkChunk[];
   entries: BnkMediaEntry[];
   hasData: boolean;
+  stidNames: Map<number, string>;
+  hircGraph: BankHircGraph | null;
 }
+
+export type ParsedBnkMetadata = Omit<ParsedBnk, 'chunks'>;
 
 function readU32(buf: Buffer, offset: number, le: boolean): number {
   return le ? buf.readUInt32LE(offset) : buf.readUInt32BE(offset);
@@ -56,6 +62,8 @@ export function parseBnkBuffer(buf: Buffer): ParsedBnk {
   let didxBuffer: Buffer | null = null;
   let dataChunkStart = -1;
   let dataBuffer: Buffer | null = null;
+  let stidBuffer: Buffer | null = null;
+  let hircBuffer: Buffer | null = null;
 
   while (pos + 8 <= buf.length) {
     const tag = buf.toString('ascii', pos, pos + 4);
@@ -81,6 +89,10 @@ export function parseBnkBuffer(buf: Buffer): ParsedBnk {
     } else if (tag === 'DATA') {
       dataChunkStart = bodyStart;
       dataBuffer = slice;
+    } else if (tag === 'STID') {
+      stidBuffer = slice;
+    } else if (tag === 'HIRC') {
+      hircBuffer = slice;
     }
 
     pos = bodyEnd;
@@ -112,6 +124,9 @@ export function parseBnkBuffer(buf: Buffer): ParsedBnk {
     }
   }
 
+  const stidNames = stidBuffer ? parseStidChunk(stidBuffer, le) : new Map<number, string>();
+  const hircGraph = hircBuffer ? parseHircChunk(hircBuffer, le, bankVersion, bankId) : null;
+
   return {
     endian: le ? 'little' : 'big',
     bankVersion,
@@ -119,6 +134,109 @@ export function parseBnkBuffer(buf: Buffer): ParsedBnk {
     chunks,
     entries,
     hasData: dataBuffer !== null,
+    stidNames,
+    hircGraph,
+  };
+}
+
+function readFdSlice(fd: number, offset: number, length: number): Buffer {
+  if (length <= 0) return Buffer.alloc(0);
+  const out = Buffer.alloc(length);
+  const read = fs.readSync(fd, out, 0, length, offset);
+  return read === length ? out : out.subarray(0, read);
+}
+
+/**
+ * Parses an embedded .bnk directly from an open file descriptor without reading
+ * the full `DATA` chunk payload—only reads `BKHD`, `DIDX`, `STID`, `HIRC`, and
+ * 4 KB header probes per `DIDX` media entry.
+ */
+export function parseBnkFromFd(
+  fd: number,
+  bnkOffset: number,
+  bnkSize: number
+): ParsedBnkMetadata {
+  if (bnkSize < 16) {
+    throw new Error('Embedded .bnk too small to be a valid Wwise SoundBank.');
+  }
+  const head = readFdSlice(fd, bnkOffset, 16);
+  if (head.length < 16 || head.toString('ascii', 0, 4) !== 'BKHD') {
+    throw new Error('Embedded .bnk missing BKHD header.');
+  }
+  const leSize = head.readUInt32LE(4);
+  const beSize = head.readUInt32BE(4);
+  const le = leSize < beSize && leSize <= bnkSize - 8;
+
+  const MAX_META_CHUNK = 64 * 1024 * 1024;
+  let pos = 0;
+  let bankVersion = 0;
+  let bankId = 0;
+  let didxBuffer: Buffer | null = null;
+  let dataChunkStart = -1;
+  let dataChunkSize = 0;
+  let stidBuffer: Buffer | null = null;
+  let hircBuffer: Buffer | null = null;
+
+  const chunkHdr = Buffer.alloc(8);
+  while (pos + 8 <= bnkSize) {
+    const read = fs.readSync(fd, chunkHdr, 0, 8, bnkOffset + pos);
+    if (read < 8) break;
+    const tag = chunkHdr.toString('ascii', 0, 4);
+    const size = readU32(chunkHdr, 4, le);
+    const bodyStart = pos + 8;
+    const bodyEnd = bodyStart + size;
+    if (bodyEnd > bnkSize) break;
+
+    if (tag === 'BKHD' && size >= 8 && size <= MAX_META_CHUNK) {
+      const slice = readFdSlice(fd, bnkOffset + bodyStart, Math.min(size, 64));
+      if (slice.length >= 8) {
+        bankVersion = readU32(slice, 0, le);
+        bankId = readU32(slice, 4, le);
+      }
+    } else if (tag === 'DIDX' && size <= MAX_META_CHUNK) {
+      didxBuffer = readFdSlice(fd, bnkOffset + bodyStart, size);
+    } else if (tag === 'DATA') {
+      dataChunkStart = bodyStart;
+      dataChunkSize = size;
+    } else if (tag === 'STID' && size <= MAX_META_CHUNK) {
+      stidBuffer = readFdSlice(fd, bnkOffset + bodyStart, size);
+    } else if (tag === 'HIRC' && size <= MAX_META_CHUNK) {
+      hircBuffer = readFdSlice(fd, bnkOffset + bodyStart, size);
+    }
+
+    pos = bodyEnd;
+  }
+
+  const entries: BnkMediaEntry[] = [];
+  if (didxBuffer && dataChunkStart >= 0) {
+    const count = Math.floor(didxBuffer.length / 12);
+    for (let i = 0; i < count; i++) {
+      const base = i * 12;
+      const id = readU32(didxBuffer, base, le);
+      const offset = readU32(didxBuffer, base + 4, le);
+      const size = readU32(didxBuffer, base + 8, le);
+      if (offset + size <= dataChunkSize) {
+        const probeLen = Math.min(size, 4096);
+        const headerSlice = readFdSlice(fd, bnkOffset + dataChunkStart + offset, probeLen);
+        entries.push({
+          id,
+          offset,
+          size,
+          dataAbsoluteOffset: dataChunkStart + offset,
+          wemInfo: inspectWemBuffer(headerSlice, size),
+        });
+      }
+    }
+  }
+
+  return {
+    endian: le ? 'little' : 'big',
+    bankVersion,
+    bankId,
+    entries,
+    hasData: dataChunkStart >= 0,
+    stidNames: stidBuffer ? parseStidChunk(stidBuffer, le) : new Map<number, string>(),
+    hircGraph: hircBuffer ? parseHircChunk(hircBuffer, le, bankVersion, bankId) : null,
   };
 }
 

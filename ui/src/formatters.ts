@@ -1,4 +1,4 @@
-import { WemCodec } from '../shared/types';
+import { AcousticTag, WemCodec, WwiseContainerKind } from '../shared/types';
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -40,3 +40,51 @@ export function codecLabel(codec: WemCodec): string {
       return 'WEM';
   }
 }
+
+export function formatHexId(id: number): string {
+  return `0x${(id >>> 0).toString(16).toUpperCase().padStart(8, '0')}`;
+}
+
+export function formatBankLabel(bankId?: number, bankName?: string): string {
+  if (bankName) return bankName;
+  if (bankId) return `BNK ${formatHexId(bankId)}`;
+  return 'Unlinked';
+}
+
+export function formatContainerKind(kind?: WwiseContainerKind): string {
+  switch (kind) {
+    case 'random-seq':
+      return 'RanSeq';
+    case 'switch':
+      return 'Switch';
+    case 'actor-mixer':
+      return 'Mixer';
+    case 'layer':
+      return 'Layer';
+    case 'music-segment':
+      return 'MusicSeg';
+    case 'music-container':
+      return 'Music';
+    default:
+      return 'Grp';
+  }
+}
+
+export function formatAcousticTag(tag: AcousticTag): string {
+  switch (tag) {
+    case 'shot-impact':
+      return 'Shot / Impact';
+    case 'transient-foley':
+      return 'Short Foley';
+    case 'loop-ambience':
+      return 'Sustained / Loop';
+    default:
+      return 'General';
+  }
+}
+
+export function formatChannels(channels: number): string {
+  if (!channels || channels <= 0) return '—';
+  return `${channels}ch`;
+}
+

@@ -105,6 +105,46 @@ export const ENCODE_PROFILES: EncodeProfileInfo[] = [
   },
 ];
 
+export type WwiseContainerKind =
+  | 'random-seq'
+  | 'switch'
+  | 'actor-mixer'
+  | 'layer'
+  | 'music-segment'
+  | 'music-container';
+
+export interface WwiseContext {
+  bankId?: number;
+  bankName?: string;
+  bankVersion?: number;
+  bankEmbeddedCount?: number;
+  soundObjectId?: number;
+  parentContainerId?: number;
+  parentContainerType?: WwiseContainerKind;
+  siblingCount?: number;
+  eventIds?: number[];
+  eventNames?: string[];
+  busId?: number;
+  busName?: string;
+}
+
+export type AcousticTag = 'shot-impact' | 'transient-foley' | 'loop-ambience' | 'general';
+
+export interface AcousticProfile {
+  peakDb: number;
+  rmsDb: number;
+  crestDb: number;
+  attackRatio: number;
+  tag: AcousticTag;
+}
+
+export interface ArchiveHircStats {
+  banksParsed: number;
+  eventsCount: number;
+  containersCount: number;
+  soundsCount: number;
+}
+
 export interface AudioEntry {
   uid: string;
   archiveId: string;
@@ -128,6 +168,8 @@ export interface AudioEntry {
   replacementPath: string | null;
   replacementName: string | null;
   replacementSize: number | null;
+  wwiseContext?: WwiseContext;
+  acousticProfile?: AcousticProfile;
 }
 
 export interface LoadedArchive {
@@ -142,6 +184,7 @@ export interface LoadedArchive {
   entries: AudioEntry[];
   warnings: string[];
   canRepack: boolean;
+  hircStats?: ArchiveHircStats;
 }
 
 export interface WwiseCliInstall {
@@ -162,11 +205,14 @@ export interface ToolStatus {
   quickbmsAvailable: boolean;
   wwiseInstalls: WwiseCliInstall[];
   selectedWwisePath: string | null;
+  defaultHashDictAvailable: boolean;
+  hashDictEntryCount: number;
+  userHashDictPaths: string[];
 }
 
 export interface JobProgressEvent {
   jobId: string;
-  phase: 'unpack' | 'pack' | 'encode' | 'preview';
+  phase: 'unpack' | 'pack' | 'encode' | 'preview' | 'analyze';
   completed: number;
   total: number;
   currentItem: string;
@@ -177,6 +223,8 @@ export interface JobProgressEvent {
 
 export interface OpenFilesResult {
   archives: LoadedArchive[];
+  updatedArchives?: LoadedArchive[];
+  loadedDictionaries?: string[];
   matchedReplacements: Array<{
     entryUid: string;
     archiveId: string;
@@ -189,6 +237,19 @@ export interface OpenFilesResult {
     name: string;
     reason: string;
   }>;
+}
+
+export interface AnalyzeEntriesRequest {
+  archiveId: string;
+  entryUids: string[];
+}
+
+export interface AnalyzeEntriesResult {
+  archiveId: string;
+  profiles: Record<string, AcousticProfile>;
+  analyzedCount: number;
+  cachedCount: number;
+  failedCount: number;
 }
 
 export interface UnpackRequest {

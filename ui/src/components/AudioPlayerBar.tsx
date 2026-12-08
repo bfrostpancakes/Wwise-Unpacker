@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Pause, Play, Volume2, RotateCcw } from 'lucide-react';
 import { AudioEntry } from '../../shared/types';
-import { codecLabel, formatDuration } from '../formatters';
+import { codecLabel, formatAcousticTag, formatBankLabel, formatContainerKind, formatDuration } from '../formatters';
 
 interface AudioPlayerBarProps {
   entry: AudioEntry | null;
@@ -110,15 +110,37 @@ export const AudioPlayerBar: React.FC<AudioPlayerBarProps> = ({
             <>
               <div className="player-title">
                 <span className="mono">{entry.id}</span>
-                {entry.cueName && <span className="player-cue">~ {entry.cueName}</span>}
+                {(entry.cueName || entry.wwiseContext?.eventNames?.[0]) && (
+                  <span className="player-cue">
+                    ~ {entry.cueName || entry.wwiseContext?.eventNames?.[0]}
+                  </span>
+                )}
                 <span className={`badge badge-${entry.codec}`}>{codecLabel(entry.codec)}</span>
+                {entry.acousticProfile && entry.acousticProfile.tag !== 'general' && (
+                  <span className={`badge badge-tag-${entry.acousticProfile.tag}`}>
+                    {formatAcousticTag(entry.acousticProfile.tag)}
+                  </span>
+                )}
               </div>
               <div className="player-sub">
                 {loading
                   ? 'Decoding audio preview...'
                   : activeError
                     ? `Preview error: ${activeError}`
-                    : `${entry.archiveName} • ${entry.sampleRate || '?'} Hz • ${entry.channels || '?'} ch`}
+                    : [
+                        entry.archiveName,
+                        `${entry.sampleRate || '?'} Hz`,
+                        `${entry.channels || '?'} ch`,
+                        entry.wwiseContext?.bankId
+                          ? formatBankLabel(entry.wwiseContext.bankId, entry.wwiseContext.bankName)
+                          : null,
+                        entry.wwiseContext?.parentContainerId
+                          ? `${formatContainerKind(entry.wwiseContext.parentContainerType)} #${entry.wwiseContext.parentContainerId}`
+                          : null,
+                        entry.wwiseContext?.busName ? `Bus: ${entry.wwiseContext.busName}` : null,
+                      ]
+                        .filter(Boolean)
+                        .join(' • ')}
               </div>
             </>
           ) : (

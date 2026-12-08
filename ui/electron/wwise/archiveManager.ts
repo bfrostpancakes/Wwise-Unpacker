@@ -3,6 +3,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  AcousticProfile,
+  AnalyzeEntriesRequest,
+  AnalyzeEntriesResult,
   AudioEntry,
   JobProgressEvent,
   LoadedArchive,
@@ -15,7 +18,7 @@ import {
   UnpackRequest,
   UnpackResult,
 } from '../../shared/types';
-import { getResolvedTools, ResolvedTools } from './toolPaths';
+import { getResolvedTools, HashDictStatusInfo, ResolvedTools } from './toolPaths';
 import { repackBnkBuffer } from './bnkContainer';
 import { extractRangeFromFile } from './pckContainer';
 import { repackPckFile } from './pckRepacker';
@@ -32,6 +35,15 @@ import {
   loadContainerFile,
   LoadedArchiveState,
 } from './archiveLoader';
+import { HashDictionary } from './fnvHash';
+import { BankHircGraph } from './hircParser';
+import { buildWwiseGraphIndex } from './wwiseGraph';
+import {
+  computeAcousticProfileFromWav,
+  getAnalysisCachePath,
+  loadAnalysisCache,
+  saveAnalysisCache,
+} from './audioProfiler';
 
 const AUDIO_EXTS = new Set(['.wav', '.ogg', '.mp3', '.flac', '.m4a', '.aac', '.opus', '.wem']);
 
@@ -59,15 +71,118 @@ export class ArchiveManager {
   private states = new Map<string, LoadedArchiveState>();
   private tempRoot: string;
   private tools: ResolvedTools;
+  private dictionary = new HashDictionary();
+  private userHashDictPaths: string[] = [];
 
-  constructor(options?: { tempRoot?: string; tools?: ResolvedTools }) {
+  constructor(options?: {
+    tempRoot?: string;
+    tools?: ResolvedTools;
+    userHashDictPaths?: string[];
+  }) {
     this.tempRoot = options?.tempRoot ?? path.join(os.tmpdir(), 'wwise-audio-studio');
     this.tools = options?.tools ?? getResolvedTools();
     fs.mkdirSync(this.tempRoot, { recursive: true });
+    this.setUserHashDictionaries(options?.userHashDictPaths ?? []);
+  }
+
+  private reloadDictionaries(): void {
+    this.dictionary.clear();
+    if (this.tools.defaultWwnames && fs.existsSync(this.tools.defaultWwnames)) {
+      this.dictionary.addWordlistFile(this.tools.defaultWwnames, false);
+    }
+    for (const p of this.userHashDictPaths) {
+      if (fs.existsSync(p)) {
+        this.dictionary.addWordlistFile(p, true);
+      }
+    }
+  }
+
+  getHashDictionaryStatus(): HashDictStatusInfo {
+    return {
+      entryCount: this.dictionary.size,
+      userPaths: [...this.userHashDictPaths],
+    };
+  }
+
+  getLoadedArchives(): LoadedArchive[] {
+    return Array.from(this.states.values()).map((s) => s.archive);
+  }
+
+  setUserHashDictionaries(paths: string[]): LoadedArchive[] {
+    const deduped: string[] = [];
+    const seen = new Set<string>();
+    for (const p of paths) {
+      if (!p || typeof p !== 'string') continue;
+      const key = p.toLowerCase();
+      if (!seen.has(key) && fs.existsSync(p)) {
+        seen.add(key);
+        deduped.push(p);
+      }
+    }
+    this.userHashDictPaths = deduped;
+    this.reloadDictionaries();
+    return this.refreshAllArchiveContexts();
+  }
+
+  addUserHashDictionary(filePath: string): LoadedArchive[] {
+    if (!filePath || !fs.existsSync(filePath)) return this.getLoadedArchives();
+    const key = filePath.toLowerCase();
+    if (!this.userHashDictPaths.some((p) => p.toLowerCase() === key)) {
+      this.userHashDictPaths = [...this.userHashDictPaths, filePath];
+    }
+    this.reloadDictionaries();
+    return this.refreshAllArchiveContexts();
+  }
+
+  removeUserHashDictionary(filePath: string): LoadedArchive[] {
+    const key = filePath.toLowerCase();
+    this.userHashDictPaths = this.userHashDictPaths.filter((p) => p.toLowerCase() !== key);
+    this.reloadDictionaries();
+    return this.refreshAllArchiveContexts();
+  }
+
+  /**
+   * Cross-bank & cross-archive Wwise HIRC/STID + FNV-1 resolution pass.
+   * Mutates `entry.wwiseContext` on all loaded archives in-place without reloading audio bytes.
+   */
+  refreshAllArchiveContexts(): LoadedArchive[] {
+    const allGraphs: BankHircGraph[] = [];
+    const allStid = new Map<number, string>();
+    const allEmbeddedCounts = new Map<number, number>();
+    const allBankVersions = new Map<number, number>();
+
+    for (const state of this.states.values()) {
+      for (const g of state.hircGraphs) allGraphs.push(g);
+      for (const [k, v] of state.stidNames.entries()) allStid.set(k, v);
+      for (const [k, v] of state.bankEmbeddedCounts.entries()) allEmbeddedCounts.set(k, v);
+      for (const [k, v] of state.bankVersions.entries()) allBankVersions.set(k, v);
+    }
+
+    const index = buildWwiseGraphIndex({
+      graphs: allGraphs,
+      stidNames: allStid,
+      bankEmbeddedCounts: allEmbeddedCounts,
+      bankVersions: allBankVersions,
+      dictionary: this.dictionary,
+    });
+
+    for (const state of this.states.values()) {
+      for (const entry of state.archive.entries) {
+        entry.wwiseContext = index.resolveForEntry({
+          wemId: entry.id,
+          parentBankId: entry.parentBankId,
+        });
+      }
+    }
+
+    return this.getLoadedArchives();
   }
 
   removeArchive(archiveId: string): void {
     this.states.delete(archiveId);
+    if (this.states.size > 0) {
+      this.refreshAllArchiveContexts();
+    }
   }
 
   private readEntryBytes(archivePath: string, src: InternalEntrySource): Buffer {
@@ -97,6 +212,9 @@ export class ArchiveManager {
     for (const s of this.states.values()) indexArchive(s.archive);
 
     const audioCandidates: string[] = [];
+    const loadedDictionaries: string[] = [];
+    const existingArchiveIds = new Set(this.states.keys());
+
     for (const filePath of expanded) {
       const ext = path.extname(filePath).toLowerCase();
       const name = path.basename(filePath);
@@ -108,6 +226,23 @@ export class ArchiveManager {
           reason:
             'Ubisoft .forge archive detected. Extract .pck/.bnk files (or browse SoundData\\PC\\*.pck) before dropping here.',
         });
+        continue;
+      }
+
+      if (ext === '.txt') {
+        const added = this.dictionary.addWordlistFile(filePath, true);
+        if (added > 0) {
+          if (!this.userHashDictPaths.some((p) => p.toLowerCase() === filePath.toLowerCase())) {
+            this.userHashDictPaths = [...this.userHashDictPaths, filePath];
+          }
+          loadedDictionaries.push(filePath);
+        } else {
+          unmatchedFiles.push({
+            path: filePath,
+            name,
+            reason: 'Text file did not contain any valid Wwise name entries.',
+          });
+        }
         continue;
       }
 
@@ -130,7 +265,7 @@ export class ArchiveManager {
         unmatchedFiles.push({
           path: filePath,
           name,
-          reason: `Unsupported file "${ext || '(none)'}". Drop .pck, .bnk, .wem, or audio files.`,
+          reason: `Unsupported file "${ext || '(none)'}". Drop .pck, .bnk, .wem, wwnames.txt, or audio files.`,
         });
       }
     }
@@ -179,7 +314,25 @@ export class ArchiveManager {
       }
     }
 
-    return { archives, matchedReplacements, unmatchedFiles };
+    let updatedArchives: LoadedArchive[] | undefined;
+    if (archives.length > 0 || loadedDictionaries.length > 0) {
+      const allRefreshed = this.refreshAllArchiveContexts();
+      const newlyOpenedIds = new Set(archives.map((a) => a.id));
+      const refreshedExisting = allRefreshed.filter(
+        (a) => existingArchiveIds.has(a.id) && !newlyOpenedIds.has(a.id)
+      );
+      if (refreshedExisting.length > 0) {
+        updatedArchives = refreshedExisting;
+      }
+    }
+
+    return {
+      archives,
+      updatedArchives,
+      loadedDictionaries: loadedDictionaries.length > 0 ? loadedDictionaries : undefined,
+      matchedReplacements,
+      unmatchedFiles,
+    };
   }
 
   async previewEntry(
@@ -262,6 +415,136 @@ export class ArchiveManager {
     };
   }
 
+  /**
+   * On-demand acoustic profiler for a filtered subset of tracks.
+   * Reuses cached analysis JSON and cached preview WAV files whenever present,
+   * decoding remaining entries concurrently and persisting results to disk.
+   */
+  async analyzeEntries(
+    req: AnalyzeEntriesRequest,
+    onProgress?: (evt: JobProgressEvent) => void
+  ): Promise<AnalyzeEntriesResult> {
+    const state = this.states.get(req.archiveId);
+    if (!state) throw new Error('Archive is not loaded.');
+
+    const uidSet = new Set(req.entryUids);
+    const targets = state.archive.entries.filter((e) => uidSet.has(e.uid));
+    const archiveStat = fs.existsSync(state.archive.path) ? fs.statSync(state.archive.path) : null;
+    const versionTag = archiveStat ? `_${archiveStat.size}_${Math.trunc(archiveStat.mtimeMs)}` : '';
+    const cachePath = archiveStat
+      ? getAnalysisCachePath(this.tempRoot, req.archiveId, archiveStat.size, archiveStat.mtimeMs)
+      : null;
+
+    const diskCache: Record<string, AcousticProfile> = cachePath
+      ? loadAnalysisCache(cachePath)
+      : {};
+    const profiles: Record<string, AcousticProfile> = {};
+    const toDecode: AudioEntry[] = [];
+    let cachedCount = 0;
+
+    for (const entry of targets) {
+      const existing = entry.acousticProfile ?? diskCache[entry.uid];
+      if (existing) {
+        entry.acousticProfile = existing;
+        profiles[entry.uid] = existing;
+        cachedCount++;
+      } else {
+        toDecode.push(entry);
+      }
+    }
+
+    if (toDecode.length === 0) {
+      return {
+        archiveId: req.archiveId,
+        profiles,
+        analyzedCount: 0,
+        cachedCount,
+        failedCount: 0,
+      };
+    }
+
+    const jobId = `analyze_${Date.now()}`;
+    const total = toDecode.length;
+    let completed = 0;
+    let analyzedCount = 0;
+    let failedCount = 0;
+
+    const previewDir = path.join(this.tempRoot, 'preview', req.archiveId);
+    const tempWorkDir = path.join(this.tempRoot, 'analyze_tmp', jobId);
+    fs.mkdirSync(tempWorkDir, { recursive: true });
+
+    try {
+      await runWithConcurrency(toDecode, defaultWorkerConcurrency(), async (entry) => {
+        const src = state.sources.get(entry.uid);
+        if (!src) {
+          failedCount++;
+          completed++;
+          return;
+        }
+        const safeUid = sanitizeFileSegment(entry.uid);
+        const cachedPreviewWav = path.join(previewDir, `${safeUid}${versionTag}.wav`);
+        const tmpWav = path.join(tempWorkDir, `${safeUid}.wav`);
+        let createdTemp = false;
+
+        try {
+          let wavBuf: Buffer;
+          if (fs.existsSync(cachedPreviewWav) && fs.statSync(cachedPreviewWav).size > 44) {
+            wavBuf = fs.readFileSync(cachedPreviewWav);
+          } else {
+            const wemBytes = this.readEntryBytes(state.archive.path, src);
+            await decodeWemBytes(wemBytes, entry.codec, 'wav', tmpWav, this.tools, tempWorkDir);
+            createdTemp = true;
+            wavBuf = fs.readFileSync(tmpWav);
+          }
+          const profile = computeAcousticProfileFromWav(wavBuf);
+          entry.acousticProfile = profile;
+          profiles[entry.uid] = profile;
+          diskCache[entry.uid] = profile;
+          analyzedCount++;
+        } catch {
+          failedCount++;
+        } finally {
+          if (createdTemp) {
+            try {
+              if (fs.existsSync(tmpWav)) fs.unlinkSync(tmpWav);
+            } catch {
+              // ignore
+            }
+          }
+          completed++;
+          if (completed % 4 === 0 || completed === total) {
+            onProgress?.({
+              jobId,
+              phase: 'analyze',
+              completed,
+              total,
+              currentItem: `${entry.id}.wem`,
+              message: `Analyzing audio (${completed}/${total})...`,
+              done: completed === total,
+            });
+          }
+        }
+      });
+    } finally {
+      try {
+        fs.rmSync(tempWorkDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+      if (cachePath && analyzedCount > 0) {
+        saveAnalysisCache(cachePath, diskCache);
+      }
+    }
+
+    return {
+      archiveId: req.archiveId,
+      profiles,
+      analyzedCount,
+      cachedCount,
+      failedCount,
+    };
+  }
+
   async unpackEntries(
     req: UnpackRequest,
     onProgress?: (evt: JobProgressEvent) => void
@@ -327,6 +610,7 @@ export class ArchiveManager {
             language: entry.language,
             codec: entry.codec,
             cueName: entry.cueName,
+            wwiseContext: entry.wwiseContext ?? null,
             relativeFile: path.relative(targetDir, outPath),
           });
         } catch (err) {

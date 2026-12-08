@@ -1,12 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { AudioEntry, LoadedArchive } from '../../shared/types';
+import { ArchiveHircStats, AudioEntry, LoadedArchive } from '../../shared/types';
 import { ResolvedTools } from './toolPaths';
 import { inspectWemBuffer } from './wemInspector';
 import { parseBnkBuffer } from './bnkContainer';
 import { parsePckFile } from './pckContainer';
 import { scanArchiveWithQuickBms } from './wavescanFallback';
+import { BankHircGraph } from './hircParser';
+import { getAnalysisCachePath, loadAnalysisCache } from './audioProfiler';
 
 export interface InternalEntrySource {
   kind: 'pck-wem' | 'pck-ext-wem' | 'pck-bnk-wem' | 'bnk-wem' | 'standalone-wem' | 'raw-file';
@@ -22,6 +24,23 @@ export interface InternalEntrySource {
 export interface LoadedArchiveState {
   archive: LoadedArchive;
   sources: Map<string, InternalEntrySource>;
+  hircGraphs: BankHircGraph[];
+  stidNames: Map<number, string>;
+  bankEmbeddedCounts: Map<number, number>;
+  bankVersions: Map<number, number>;
+}
+
+function summarizeHircGraphs(graphs: BankHircGraph[]): ArchiveHircStats | undefined {
+  if (graphs.length === 0) return undefined;
+  let eventsCount = 0;
+  let containersCount = 0;
+  let soundsCount = 0;
+  for (const g of graphs) {
+    eventsCount += g.events.length;
+    containersCount += g.containers.length;
+    soundsCount += g.sounds.length;
+  }
+  return { banksParsed: graphs.length, eventsCount, containersCount, soundsCount };
 }
 
 export function toHexId(id: number): string {
@@ -111,6 +130,10 @@ async function loadWithQuickBmsFallback(
       canRepack: false,
     },
     sources,
+    hircGraphs: [],
+    stidNames: new Map(),
+    bankEmbeddedCounts: new Map(),
+    bankVersions: new Map(),
   };
 }
 
@@ -161,6 +184,10 @@ function loadStandaloneWem(
       canRepack: false,
     },
     sources,
+    hircGraphs: [],
+    stidNames: new Map(),
+    bankEmbeddedCounts: new Map(),
+    bankVersions: new Map(),
   };
 }
 
@@ -177,6 +204,7 @@ function loadBnk(
     const uid = `${archiveId}::bnk::${m.id}::${idx}`;
     sources.set(uid, {
       kind: 'bnk-wem',
+      bankId: parsed.bankId || undefined,
       mediaId: m.id,
       byteOffset: m.dataAbsoluteOffset,
       size: m.size,
@@ -189,6 +217,7 @@ function loadBnk(
         archiveName,
         containerType: 'bnk',
         kind: 'wem',
+        parentBankId: parsed.bankId || undefined,
         id: m.id,
         language: 'SoundBank',
         cueName: m.wemInfo.cueName,
@@ -202,9 +231,24 @@ function loadBnk(
       })
     );
   });
+
+  const hircGraphs = parsed.hircGraph ? [parsed.hircGraph] : [];
+  const stidNames = new Map(parsed.stidNames);
+  const bankEmbeddedCounts = new Map<number, number>();
+  const bankVersions = new Map<number, number>();
+  if (parsed.bankId) {
+    bankEmbeddedCounts.set(parsed.bankId, parsed.entries.length);
+    if (parsed.bankVersion) bankVersions.set(parsed.bankId, parsed.bankVersion);
+  }
+  const hircStats = summarizeHircGraphs(hircGraphs);
+
   const warnings =
     entries.length === 0
-      ? ['SoundBank contains no embedded DIDX/DATA audio (event-only HIRC bank).']
+      ? [
+          hircStats
+            ? `Event/Hierarchy SoundBank (0 embedded DIDX tracks; parsed ${hircStats.eventsCount} events, ${hircStats.containersCount} containers, ${hircStats.soundsCount} sounds — cross-linked to loaded containers).`
+            : 'SoundBank contains no embedded DIDX/DATA audio (event-only HIRC bank).',
+        ]
       : [];
   return {
     archive: {
@@ -219,8 +263,13 @@ function loadBnk(
       entries,
       warnings,
       canRepack: entries.length > 0,
+      hircStats,
     },
     sources,
+    hircGraphs,
+    stidNames,
+    bankEmbeddedCounts,
+    bankVersions,
   };
 }
 
@@ -270,8 +319,18 @@ function loadPck(
   for (const w of parsed.wems) pushWem(w, false);
   for (const ew of parsed.externalWems) pushWem(ew, true);
 
+  const hircGraphs: BankHircGraph[] = [];
+  const stidNames = new Map<number, string>();
+  const bankEmbeddedCounts = new Map<number, number>();
+  const bankVersions = new Map<number, number>();
+
   for (const bank of parsed.banks) {
     langSet.add(bank.language);
+    bankEmbeddedCounts.set(bank.id, bank.mediaEntries.length);
+    if (bank.bankVersion) bankVersions.set(bank.id, bank.bankVersion);
+    for (const [k, v] of bank.stidNames.entries()) stidNames.set(k, v);
+    if (bank.hircGraph) hircGraphs.push(bank.hircGraph);
+
     bank.mediaEntries.forEach((m, mIdx) => {
       const uid = `${archiveId}::pck-bnk::${bank.index}::${m.id}::${mIdx}`;
       const absOffset = bank.byteOffset + m.dataAbsoluteOffset;
@@ -321,8 +380,13 @@ function loadPck(
       entries,
       warnings: [],
       canRepack: true,
+      hircStats: summarizeHircGraphs(hircGraphs),
     },
     sources,
+    hircGraphs,
+    stidNames,
+    bankEmbeddedCounts,
+    bankVersions,
   };
 }
 
@@ -336,19 +400,32 @@ export async function loadContainerFile(
   const archiveName = path.basename(filePath);
   const archiveId = crypto.createHash('sha1').update(filePath.toLowerCase()).digest('hex').slice(0, 12);
 
+  let state: LoadedArchiveState;
   if (ext === '.wem') {
-    return loadStandaloneWem(filePath, archiveId, archiveName, stat.size);
-  }
-  if (ext === '.bnk') {
+    state = loadStandaloneWem(filePath, archiveId, archiveName, stat.size);
+  } else if (ext === '.bnk') {
     try {
-      return loadBnk(filePath, archiveId, archiveName, stat.size);
+      state = loadBnk(filePath, archiveId, archiveName, stat.size);
     } catch {
-      return loadWithQuickBmsFallback(filePath, archiveId, archiveName, stat.size, tools, tempRoot);
+      state = await loadWithQuickBmsFallback(filePath, archiveId, archiveName, stat.size, tools, tempRoot);
+    }
+  } else {
+    try {
+      state = loadPck(filePath, archiveId, archiveName, stat.size);
+    } catch {
+      state = await loadWithQuickBmsFallback(filePath, archiveId, archiveName, stat.size, tools, tempRoot);
     }
   }
-  try {
-    return loadPck(filePath, archiveId, archiveName, stat.size);
-  } catch {
-    return loadWithQuickBmsFallback(filePath, archiveId, archiveName, stat.size, tools, tempRoot);
+
+  // Hydrate previously computed acoustic profiles from persistent temp cache (instant, zero decode)
+  const cachePath = getAnalysisCachePath(tempRoot, archiveId, stat.size, stat.mtimeMs);
+  const cachedProfiles = loadAnalysisCache(cachePath);
+  if (Object.keys(cachedProfiles).length > 0) {
+    for (const entry of state.archive.entries) {
+      const prof = cachedProfiles[entry.uid];
+      if (prof) entry.acousticProfile = prof;
+    }
   }
+
+  return state;
 }

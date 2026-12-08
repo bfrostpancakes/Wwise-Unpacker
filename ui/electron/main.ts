@@ -5,6 +5,7 @@ import { createAudioFileResponse, resolveAudioProtocolPath } from './audioProtoc
 import { ArchiveManager } from './wwise/archiveManager';
 import { getToolStatus } from './wwise/toolPaths';
 import {
+  AnalyzeEntriesRequest,
   JobProgressEvent,
   PackRequest,
   StandaloneConvertRequest,
@@ -13,6 +14,7 @@ import {
 
 let mainWindow: BrowserWindow | null = null;
 let selectedWwisePath: string | null = null;
+let userHashDictPaths: string[] = [];
 const manager = new ArchiveManager();
 
 function getSettingsPath(): string {
@@ -27,17 +29,24 @@ function loadSettings(): void {
       if (typeof parsed.selectedWwisePath === 'string') {
         selectedWwisePath = parsed.selectedWwisePath;
       }
+      if (Array.isArray(parsed.userHashDictPaths)) {
+        userHashDictPaths = parsed.userHashDictPaths.filter(
+          (x: unknown): x is string => typeof x === 'string' && x.length > 0
+        );
+      }
     }
   } catch {
     // ignore corrupt settings
   }
+  manager.setUserHashDictionaries(userHashDictPaths);
+  userHashDictPaths = manager.getHashDictionaryStatus().userPaths;
 }
 
 function saveSettings(): void {
   try {
     fs.writeFileSync(
       getSettingsPath(),
-      JSON.stringify({ selectedWwisePath }, null, 2),
+      JSON.stringify({ selectedWwisePath, userHashDictPaths }, null, 2),
       'utf8'
     );
   } catch {
@@ -96,12 +105,15 @@ app.whenReady().then(() => {
     }
   };
 
-  ipcMain.handle('tools:status', () => getToolStatus(selectedWwisePath));
+  const buildToolStatus = () =>
+    getToolStatus(selectedWwisePath, manager.getHashDictionaryStatus());
+
+  ipcMain.handle('tools:status', () => buildToolStatus());
 
   ipcMain.handle('tools:set-wwise', (_evt, exePath: string | null) => {
     selectedWwisePath = exePath;
     saveSettings();
-    return getToolStatus(selectedWwisePath);
+    return buildToolStatus();
   });
 
   ipcMain.handle('tools:browse-wwise', async () => {
@@ -114,7 +126,34 @@ app.whenReady().then(() => {
     if (res.canceled || res.filePaths.length === 0) return null;
     selectedWwisePath = res.filePaths[0];
     saveSettings();
-    return getToolStatus(selectedWwisePath);
+    return buildToolStatus();
+  });
+
+  ipcMain.handle('tools:browse-hash-dict', async () => {
+    if (!mainWindow) return null;
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Select Wwise Name Dictionary (wwnames.txt)',
+      filters: [
+        { name: 'Wwise Name Lists (*.txt)', extensions: ['txt'] },
+        { name: 'All Files', extensions: ['*'] },
+      ],
+      properties: ['openFile', 'multiSelections'],
+    });
+    if (res.canceled || res.filePaths.length === 0) return null;
+    let archives = manager.getLoadedArchives();
+    for (const filePath of res.filePaths) {
+      archives = manager.addUserHashDictionary(filePath);
+    }
+    userHashDictPaths = manager.getHashDictionaryStatus().userPaths;
+    saveSettings();
+    return { status: buildToolStatus(), archives };
+  });
+
+  ipcMain.handle('tools:remove-hash-dict', (_evt, dictPath: string) => {
+    const archives = manager.removeUserHashDictionary(dictPath);
+    userHashDictPaths = manager.getHashDictionaryStatus().userPaths;
+    saveSettings();
+    return { status: buildToolStatus(), archives };
   });
 
   ipcMain.handle('dialog:pick-files', async (_evt, mode: 'containers' | 'audio') => {
@@ -157,12 +196,22 @@ app.whenReady().then(() => {
     return res.canceled ? null : res.filePath;
   });
 
-  ipcMain.handle('archive:open-paths', (_evt, paths: string[]) => manager.openPaths(paths));
+  ipcMain.handle('archive:open-paths', async (_evt, paths: string[]) => {
+    const res = await manager.openPaths(paths);
+    if (res.loadedDictionaries && res.loadedDictionaries.length > 0) {
+      userHashDictPaths = manager.getHashDictionaryStatus().userPaths;
+      saveSettings();
+    }
+    return res;
+  });
   ipcMain.handle('archive:remove', (_evt, archiveId: string) => manager.removeArchive(archiveId));
   ipcMain.handle(
     'audio:preview',
     (_evt, archiveId: string, entryUid: string, overridePath: string | null) =>
       manager.previewEntry(archiveId, entryUid, overridePath)
+  );
+  ipcMain.handle('audio:analyze-entries', (_evt, req: AnalyzeEntriesRequest) =>
+    manager.analyzeEntries(req, emitProgress)
   );
   ipcMain.handle('archive:unpack', (_evt, req: UnpackRequest) =>
     manager.unpackEntries(req, emitProgress)

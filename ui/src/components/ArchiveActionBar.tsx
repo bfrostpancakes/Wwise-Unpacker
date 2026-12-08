@@ -1,5 +1,5 @@
 import React from 'react';
-import { Download, PackageCheck } from 'lucide-react';
+import { Activity, Download, PackageCheck } from 'lucide-react';
 import { ExportFormat, LoadedArchive } from '../../shared/types';
 
 interface ArchiveActionBarProps {
@@ -7,10 +7,12 @@ interface ArchiveActionBarProps {
   exportFormat: ExportFormat;
   selectedCount: number;
   modifiedCount: number;
+  visibleCount: number;
   busy: boolean;
   onChangeFormat: (fmt: ExportFormat) => void;
   onUnpackAll: () => void;
   onUnpackSelected: () => void;
+  onAnalyzeVisible: () => void;
   onOpenPack: () => void;
 }
 
@@ -19,10 +21,12 @@ export const ArchiveActionBar: React.FC<ArchiveActionBarProps> = ({
   exportFormat,
   selectedCount,
   modifiedCount,
+  visibleCount,
   busy,
   onChangeFormat,
   onUnpackAll,
   onUnpackSelected,
+  onAnalyzeVisible,
   onOpenPack,
 }) => (
   <div className="action-bar">
@@ -53,6 +57,14 @@ export const ArchiveActionBar: React.FC<ArchiveActionBarProps> = ({
       )}
     </div>
     <div className="action-group">
+      <button
+        className="btn-secondary"
+        disabled={busy || visibleCount === 0}
+        title="Decode visible tracks lazily to compute Peak dBFS, Crest Factor, and Shot/Foley/Loop auto-tags (cached on disk)"
+        onClick={onAnalyzeVisible}
+      >
+        <Activity size={14} /> Analyze Visible ({visibleCount.toLocaleString()})
+      </button>
       {archive.canRepack && (
         <button
           className="btn-mod"

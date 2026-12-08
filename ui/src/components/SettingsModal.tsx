@@ -1,5 +1,5 @@
 import React from 'react';
-import { CheckCircle2, AlertTriangle, FolderSearch, X, Cpu } from 'lucide-react';
+import { CheckCircle2, AlertTriangle, FolderSearch, X, Cpu, BookOpen, Trash2 } from 'lucide-react';
 import { ToolStatus } from '../../shared/types';
 
 interface SettingsModalProps {
@@ -7,6 +7,8 @@ interface SettingsModalProps {
   onClose: () => void;
   onSelectWwise: (exePath: string | null) => void;
   onBrowseWwise: () => void;
+  onBrowseHashDict: () => void;
+  onRemoveHashDict: (dictPath: string) => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -14,6 +16,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onClose,
   onSelectWwise,
   onBrowseWwise,
+  onBrowseHashDict,
+  onRemoveHashDict,
 }) => {
   if (!status) return null;
 
@@ -124,6 +128,47 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 Browse for WwiseConsole.exe / WwiseCLI.exe...
               </button>
             </div>
+          </section>
+
+          <section className="settings-section">
+            <h3>Wwise Name Dictionary (FNV-1 / wwnames.txt)</h3>
+            <p className="muted-text">
+              Resolves hashed Wwise Bank, Event, and Bus IDs back to readable names in-place without
+              reloading open containers. Compatible with <code>wwiser</code> <code>wwnames.txt</code>{' '}
+              wordlists (you can also drop a <code>.txt</code> list directly onto the app window).
+            </p>
+            <div className="dict-summary">
+              <div className="dict-summary-left">
+                <BookOpen size={15} className="text-accent" />
+                <span>
+                  <strong>{status.hashDictEntryCount.toLocaleString()}</strong> hash name(s) indexed
+                </span>
+                {status.defaultHashDictAvailable && (
+                  <span className="badge badge-ok">Default list active</span>
+                )}
+              </div>
+              <button className="btn-secondary btn-xs" onClick={onBrowseHashDict}>
+                <FolderSearch size={14} /> Load wwnames.txt...
+              </button>
+            </div>
+            {status.userHashDictPaths.length > 0 && (
+              <div className="dict-file-list">
+                {status.userHashDictPaths.map((dictPath) => (
+                  <div key={dictPath} className="dict-file-row">
+                    <span className="mono truncate" title={dictPath}>
+                      {dictPath}
+                    </span>
+                    <button
+                      className="btn-ghost btn-xs text-err"
+                      title="Remove dictionary file"
+                      onClick={() => onRemoveHashDict(dictPath)}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </section>
         </div>
 

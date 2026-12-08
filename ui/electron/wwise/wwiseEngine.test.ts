@@ -15,6 +15,9 @@ import { repackPckFile } from './pckRepacker';
 import { buildConversionSettingsWwu, buildWsourcesXml } from './wwiseCliEncoder';
 import { getResolvedTools, getToolStatus } from './toolPaths';
 import { ArchiveManager } from './archiveManager';
+import { fnv1Hash32, HashDictionary, parseWwnamesText } from './fnvHash';
+import { parseHircChunk, parseStidChunk } from './hircParser';
+import { computeAcousticProfileFromWav } from './audioProfiler';
 import {
   createAudioFileResponse,
   parseByteRange,
@@ -453,5 +456,189 @@ describe('Wwise Binary Engine & CLI Pipeline', () => {
 
     const badRangeRes = createAudioFileResponse(samplePath, 'bytes=500-600');
     expect(badRangeRes.status).toBe(416);
+  });
+
+  it('computes Wwise 32-bit FNV-1 hashes and parses wwiser wwnames.txt dictionaries', () => {
+    expect(fnv1Hash32('init')).toBe(1355168291);
+    expect(fnv1Hash32('INIT')).toBe(1355168291);
+
+    const parsed = parseWwnamesText(
+      [
+        '# comment line',
+        '// another comment',
+        '',
+        'Play_Wpn_Flintlock_Fire  # inline note',
+        '1355168291: Init',
+        'Master Audio Bus',
+      ].join('\n')
+    );
+    expect(parsed.get(fnv1Hash32('Play_Wpn_Flintlock_Fire'))).toBe('Play_Wpn_Flintlock_Fire');
+    expect(parsed.get(1355168291)).toBe('Init');
+    expect(parsed.get(fnv1Hash32('Master Audio Bus'))).toBe('Master Audio Bus');
+
+    const dict = new HashDictionary();
+    dict.addEntries(parsed);
+    expect(dict.lookup(fnv1Hash32('play_wpn_flintlock_fire'))).toBe('Play_Wpn_Flintlock_Fire');
+  });
+
+  it('profiles impulsive transients vs sustained loops and hydrates analysis cache on reload', async () => {
+    const sampleRate = 48000;
+    const shotSamples = sampleRate;
+    const shotWav = makePcmWav(shotSamples, 440, sampleRate);
+    for (let i = 0; i < shotSamples; i++) {
+      const env = i < 1200 ? 1.0 : Math.exp(-(i - 1200) / 1400);
+      const val = Math.round(((i % 7) - 3) * 10000 * env);
+      shotWav.writeInt16LE(Math.max(-32767, Math.min(32767, val)), 44 + i * 2);
+    }
+    const shotProf = computeAcousticProfileFromWav(shotWav);
+    expect(shotProf.crestDb).toBeGreaterThanOrEqual(12.5);
+    expect(shotProf.attackRatio).toBeGreaterThan(0.5);
+    expect(shotProf.tag).toBe('shot-impact');
+
+    const loopWav = makePcmWav(sampleRate * 5, 220, sampleRate);
+    const loopProf = computeAcousticProfileFromWav(loopWav);
+    expect(loopProf.crestDb).toBeLessThan(5);
+    expect(loopProf.attackRatio).toBeLessThan(0.1);
+    expect(loopProf.tag).toBe('loop-ambience');
+
+    const shotWemPath = path.join(tmpDir, '654321_shot.wem');
+    fs.writeFileSync(shotWemPath, buildWwisePcmWem(shotWav));
+    const cacheRoot = path.join(tmpDir, 'prof_mgr');
+    const tools = getResolvedTools();
+    const mgr1 = new ArchiveManager({ tempRoot: cacheRoot, tools });
+    const open1 = await mgr1.openPaths([shotWemPath]);
+    const arch1 = open1.archives[0];
+
+    const res1 = await mgr1.analyzeEntries({
+      archiveId: arch1.id,
+      entryUids: arch1.entries.map((e) => e.uid),
+    });
+    expect(res1.analyzedCount).toBe(1);
+    expect(res1.profiles[arch1.entries[0].uid].tag).toBe('shot-impact');
+
+    const mgr2 = new ArchiveManager({ tempRoot: cacheRoot, tools });
+    const open2 = await mgr2.openPaths([shotWemPath]);
+    expect(open2.archives[0].entries[0].acousticProfile?.tag).toBe('shot-impact');
+  });
+
+  it('parses STID + HIRC graphs (v89 & v134), preserves chunks on repack, and cross-links PCK WEMs', async () => {
+    const buildStid = (bankId: number, name: string): Buffer => {
+      const nameBuf = Buffer.from(name, 'utf8');
+      const out = Buffer.alloc(8 + 5 + nameBuf.length);
+      out.writeUInt32LE(1, 0);
+      out.writeUInt32LE(1, 4);
+      out.writeUInt32LE(bankId, 8);
+      out.writeUInt8(nameBuf.length, 12);
+      nameBuf.copy(out, 13);
+      return out;
+    };
+
+    const hircObj = (type: number, id: number, payload: Buffer): Buffer => {
+      const out = Buffer.alloc(9 + payload.length);
+      out.writeUInt8(type, 0);
+      out.writeUInt32LE(4 + payload.length, 1);
+      out.writeUInt32LE(id, 5);
+      payload.copy(out, 9);
+      return out;
+    };
+
+    const buildHirc = (legacyV89: boolean, evId: number, actId: number, cntrId: number, busId: number, wems: number[]) => {
+      const objs: Buffer[] = [];
+      const sndIds = wems.map((_, i) => 2000 + i);
+      wems.forEach((srcId, i) => {
+        const src = legacyV89 ? Buffer.alloc(25) : Buffer.alloc(14);
+        src.writeUInt32LE(0x00010001, 0);
+        if (legacyV89) {
+          src.writeUInt32LE(0, 4);
+          src.writeUInt32LE(srcId, 8);
+          src.writeUInt32LE(srcId, 12);
+        } else {
+          src.writeUInt8(0, 4);
+          src.writeUInt32LE(srcId, 5);
+        }
+        const nb = Buffer.alloc(legacyV89 ? 10 : 11);
+        nb.writeUInt32LE(cntrId, legacyV89 ? 6 : 7);
+        objs.push(hircObj(0x02, sndIds[i], Buffer.concat([src, nb])));
+      });
+
+      const cBase = Buffer.alloc(legacyV89 ? 10 : 11);
+      cBase.writeUInt32LE(busId, legacyV89 ? 2 : 3);
+      const kids = Buffer.alloc(4 + sndIds.length * 4);
+      kids.writeUInt32LE(sndIds.length, 0);
+      sndIds.forEach((id, i) => kids.writeUInt32LE(id, 4 + i * 4));
+      objs.push(hircObj(0x05, cntrId, Buffer.concat([cBase, kids])));
+
+      const act = Buffer.alloc(7);
+      act.writeUInt16LE(0x0403, 0);
+      act.writeUInt32LE(cntrId, 2);
+      objs.push(hircObj(0x03, actId, act));
+
+      const ev = Buffer.alloc(legacyV89 ? 8 : 5);
+      if (legacyV89) {
+        ev.writeUInt32LE(1, 0);
+        ev.writeUInt32LE(actId, 4);
+      } else {
+        ev.writeUInt8(1, 0);
+        ev.writeUInt32LE(actId, 1);
+      }
+      objs.push(hircObj(0x04, evId, ev));
+
+      const cnt = Buffer.alloc(4);
+      cnt.writeUInt32LE(objs.length, 0);
+      return Buffer.concat([cnt, ...objs]);
+    };
+
+    const evId = fnv1Hash32('Play_Flintlock_Shot');
+    const busId = fnv1Hash32('SFX');
+    const stidBuf = buildStid(444001, 'Weapon_Flintlock');
+    expect(parseStidChunk(stidBuf, true).get(444001)).toBe('Weapon_Flintlock');
+
+    const v89 = parseHircChunk(buildHirc(true, evId, 3001, 4200, busId, [910001, 910002]), true, 89, 444001);
+    expect(v89.sounds).toHaveLength(2);
+    expect(v89.containers[0].kind).toBe('random-seq');
+    expect(v89.events[0].actionIds).toEqual([3001]);
+    expect(parseHircChunk(Buffer.from([99, 0, 0, 0, 255, 255]), true, 134, 1).sounds).toEqual([]);
+
+    const wemA = buildWwisePcmWem(makePcmWav(2400, 440));
+    const wemB = buildWwisePcmWem(makePcmWav(2400, 660));
+    const hircV134 = buildHirc(false, evId, 3002, 5200, busId, [920001, 920002]);
+    const stidHdr = Buffer.alloc(8);
+    stidHdr.write('STID', 0, 'ascii');
+    stidHdr.writeUInt32LE(stidBuf.length, 4);
+    const bnkBuf = Buffer.concat([
+      makeSyntheticBnk(444001, [{ id: 920001, wem: wemA }], hircV134),
+      stidHdr,
+      stidBuf,
+    ]);
+
+    const repacked = repackBnkBuffer(bnkBuf, new Map([[920001, wemB]]));
+    const reparsed = parseBnkBuffer(repacked.buffer);
+    expect(reparsed.chunks.find((c) => c.tag === 'HIRC')?.data.equals(hircV134)).toBe(true);
+    expect(reparsed.chunks.find((c) => c.tag === 'STID')?.data.equals(stidBuf)).toBe(true);
+
+    const pckPath = path.join(tmpDir, 'ctx_weapons.pck');
+    fs.writeFileSync(
+      pckPath,
+      makeSyntheticPck(
+        [{ id: 444001, langId: 0, data: bnkBuf }],
+        [{ id: 920002, langId: 0, data: wemB }]
+      )
+    );
+    const mgr = new ArchiveManager({ tempRoot: path.join(tmpDir, 'ctx_mgr'), tools: getResolvedTools() });
+    const opened = await mgr.openPaths([pckPath]);
+    const loose = opened.archives[0].entries.find((e) => e.id === 920002)!;
+    expect(loose.wwiseContext?.bankName).toBe('Weapon_Flintlock');
+    expect(loose.wwiseContext?.parentContainerId).toBe(5200);
+    expect(loose.wwiseContext?.parentContainerType).toBe('random-seq');
+    expect(loose.wwiseContext?.siblingCount).toBe(2);
+    expect(loose.wwiseContext?.eventIds).toEqual([evId]);
+    expect(loose.wwiseContext?.busName).toBe('SFX');
+
+    const dictPath = path.join(tmpDir, 'game_wwnames.txt');
+    fs.writeFileSync(dictPath, 'Play_Flintlock_Shot\n', 'utf8');
+    const refreshed = mgr.addUserHashDictionary(dictPath);
+    expect(refreshed[0].entries.find((e) => e.id === 920002)?.wwiseContext?.eventNames).toEqual([
+      'Play_Flintlock_Shot',
+    ]);
   });
 });

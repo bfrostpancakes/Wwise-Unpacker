@@ -29,6 +29,36 @@ import {
   resolveOverwriteDecision,
 } from './replacementFlow';
 
+function mergeArchivesPreservingReplacements(
+  current: LoadedArchive[],
+  incoming: LoadedArchive[]
+): LoadedArchive[] {
+  if (incoming.length === 0) return current;
+  const map = new Map(current.map((a) => [a.id, a]));
+  for (const nextArch of incoming) {
+    const prevArch = map.get(nextArch.id);
+    if (!prevArch) {
+      map.set(nextArch.id, nextArch);
+      continue;
+    }
+    const prevByUid = new Map(prevArch.entries.map((e) => [e.uid, e]));
+    map.set(nextArch.id, {
+      ...nextArch,
+      entries: nextArch.entries.map((e) => {
+        const old = prevByUid.get(e.uid);
+        if (!old || !old.replacementPath) return e;
+        return {
+          ...e,
+          replacementPath: old.replacementPath,
+          replacementName: old.replacementName,
+          replacementSize: old.replacementSize,
+        };
+      }),
+    });
+  }
+  return Array.from(map.values());
+}
+
 export default function App() {
   const [tab, setTab] = useState<'archives' | 'converter'>('archives');
   const [toolStatus, setToolStatus] = useState<ToolStatus | null>(null);
@@ -50,6 +80,8 @@ export default function App() {
   const [globalDragging, setGlobalDragging] = useState(false);
   const [rowDragActive, setRowDragActive] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [visibleEntryCount, setVisibleEntryCount] = useState(0);
+  const visibleEntryUidsRef = useRef<string[]>([]);
   const dragDepthRef = useRef(0);
   const archivesRef = useRef<LoadedArchive[]>(archives);
   archivesRef.current = archives;
@@ -126,16 +158,25 @@ export default function App() {
         const res = await window.wwiseApi.openPaths(paths);
         let mergedArchives = archivesRef.current;
 
-        if (res.archives.length > 0) {
-          const map = new Map(archivesRef.current.map((a) => [a.id, a]));
-          for (const a of res.archives) map.set(a.id, a);
-          mergedArchives = Array.from(map.values());
+        const incoming = [...res.archives, ...(res.updatedArchives ?? [])];
+        if (incoming.length > 0) {
+          mergedArchives = mergeArchivesPreservingReplacements(archivesRef.current, incoming);
           archivesRef.current = mergedArchives;
           setArchives(mergedArchives);
-          setActiveArchiveId(res.archives[res.archives.length - 1].id);
-          setTab('archives');
-          const count = res.archives.reduce((s, a) => s + a.entries.length, 0);
-          pushToast('ok', `Loaded ${res.archives.length} container(s) (${count.toLocaleString()} tracks).`);
+          if (res.archives.length > 0) {
+            setActiveArchiveId(res.archives[res.archives.length - 1].id);
+            setTab('archives');
+            const count = res.archives.reduce((s, a) => s + a.entries.length, 0);
+            pushToast('ok', `Loaded ${res.archives.length} container(s) (${count.toLocaleString()} tracks).`);
+          }
+        }
+
+        if (res.loadedDictionaries && res.loadedDictionaries.length > 0) {
+          window.wwiseApi.getToolStatus().then(setToolStatus).catch(() => {});
+          pushToast(
+            'ok',
+            `Loaded ${res.loadedDictionaries.length} Wwise name dictionary file(s) — refreshed track context.`
+          );
         }
 
         if (res.matchedReplacements.length > 0) {
@@ -401,6 +442,62 @@ export default function App() {
     requestEntryReplacement(entry, fp, fp.split(/[\\/]/).pop() || fp, size);
   };
 
+  const handleVisibleUidsChange = useCallback((uids: string[]) => {
+    visibleEntryUidsRef.current = uids;
+    setVisibleEntryCount(uids.length);
+  }, []);
+
+  const handleAnalyzeVisible = async () => {
+    if (!activeArchive) return;
+    const uids = visibleEntryUidsRef.current;
+    if (uids.length === 0) return;
+    try {
+      const res = await window.wwiseApi.analyzeEntries({
+        archiveId: activeArchive.id,
+        entryUids: uids,
+      });
+      setArchives((prev) =>
+        prev.map((a) => {
+          if (a.id !== res.archiveId) return a;
+          return {
+            ...a,
+            entries: a.entries.map((e) =>
+              res.profiles[e.uid] ? { ...e, acousticProfile: res.profiles[e.uid] } : e
+            ),
+          };
+        })
+      );
+      const cacheNote = res.cachedCount > 0 ? ` (${res.cachedCount} cached)` : '';
+      const failNote = res.failedCount > 0 ? `, ${res.failedCount} failed` : '';
+      pushToast(
+        res.failedCount > 0 ? 'warn' : 'ok',
+        `Analyzed ${res.analyzedCount} track(s)${cacheNote}${failNote}. Sort by Signal (Crest) to surface shots & impacts.`
+      );
+    } catch (err) {
+      pushToast('err', err instanceof Error ? err.message : String(err));
+    } finally {
+      setProgress(null);
+    }
+  };
+
+  const handleBrowseHashDict = async () => {
+    const updated = await window.wwiseApi.browseHashDictionary();
+    if (!updated) return;
+    setToolStatus(updated.status);
+    setArchives((prev) => mergeArchivesPreservingReplacements(prev, updated.archives));
+    pushToast(
+      'ok',
+      `Dictionary updated (${updated.status.hashDictEntryCount.toLocaleString()} names indexed) — refreshed track context.`
+    );
+  };
+
+  const handleRemoveHashDict = async (dictPath: string) => {
+    const updated = await window.wwiseApi.removeHashDictionary(dictPath);
+    setToolStatus(updated.status);
+    setArchives((prev) => mergeArchivesPreservingReplacements(prev, updated.archives));
+    pushToast('info', 'Removed dictionary file and refreshed track context.');
+  };
+
   const currentOverwriteItem = overwriteBatch ? overwriteBatch.queue[overwriteBatch.index] ?? null : null;
 
   return (
@@ -485,10 +582,12 @@ export default function App() {
                   exportFormat={exportFormat}
                   selectedCount={selectedInActiveCount}
                   modifiedCount={modifiedInActive.length}
+                  visibleCount={visibleEntryCount}
                   busy={Boolean(progress)}
                   onChangeFormat={setExportFormat}
                   onUnpackAll={() => handleUnpack(false)}
                   onUnpackSelected={() => handleUnpack(true)}
+                  onAnalyzeVisible={handleAnalyzeVisible}
                   onOpenPack={() => setShowPackModal(true)}
                 />
                 {activeArchive.warnings.map((w, idx) => (
@@ -502,6 +601,7 @@ export default function App() {
                   activeEntryUid={activeEntryUid}
                   canRepack={activeArchive.canRepack}
                   keyboardBlocked={Boolean(showSettings || showPackModal || currentOverwriteItem)}
+                  onVisibleUidsChange={handleVisibleUidsChange}
                   onToggleSelect={(uid) =>
                     setSelectedUids((prev) => {
                       const next = new Set(prev);
@@ -569,6 +669,8 @@ export default function App() {
             const updated = await window.wwiseApi.browseWwiseExecutable();
             if (updated) setToolStatus(updated);
           }}
+          onBrowseHashDict={handleBrowseHashDict}
+          onRemoveHashDict={handleRemoveHashDict}
         />
       )}
 
