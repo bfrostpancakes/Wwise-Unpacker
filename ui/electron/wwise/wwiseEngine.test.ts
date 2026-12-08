@@ -99,6 +99,102 @@ function makeSyntheticBnk(
   return Buffer.concat([bkhd, didxHdr, didxBody, dataHdr, dataBody, hircHdr, hircPayload]);
 }
 
+function makeFakeVorbisWem(bodySize: number): Buffer {
+  const buf = Buffer.alloc(94 + bodySize);
+  buf.write('RIFF', 0, 'ascii');
+  buf.writeUInt32LE(buf.length - 8, 4);
+  buf.write('WAVE', 8, 'ascii');
+  buf.write('fmt ', 12, 'ascii');
+  buf.writeUInt32LE(66, 16);
+  buf.writeUInt16LE(0xffff, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(48000, 24);
+  buf.writeUInt32LE(12000, 28);
+  buf.write('data', 86, 'ascii');
+  buf.writeUInt32LE(bodySize, 90);
+  buf.fill(0xab, 94);
+  return buf;
+}
+
+function makeV88HircSound(
+  objId: number,
+  pluginId: number,
+  st: number,
+  srcId: number,
+  fileId: number,
+  uOff: number,
+  uSz: number
+): Buffer {
+  const pay = Buffer.alloc((st === 1 ? 17 : 25) + 10);
+  pay.writeUInt32LE(pluginId, 0);
+  pay.writeUInt32LE(st, 4);
+  pay.writeUInt32LE(srcId, 8);
+  pay.writeUInt32LE(fileId, 12);
+  if (st !== 1) {
+    pay.writeUInt32LE(uOff, 16);
+    pay.writeUInt32LE(uSz, 20);
+  }
+  const out = Buffer.alloc(9 + pay.length);
+  out.writeUInt8(0x02, 0);
+  out.writeUInt32LE(4 + pay.length, 1);
+  out.writeUInt32LE(objId, 5);
+  pay.copy(out, 9);
+  return out;
+}
+
+function makeV88Bnk(
+  bankId: number,
+  tracks: Array<{ id: number; wem: Buffer }>,
+  hircFn: (dataStart: number, offs: number[]) => Buffer[]
+): Buffer {
+  const bkhd = Buffer.alloc(16);
+  bkhd.write('BKHD', 0, 'ascii');
+  bkhd.writeUInt32LE(8, 4);
+  bkhd.writeUInt32LE(88, 8);
+  bkhd.writeUInt32LE(bankId, 12);
+  const parts: Buffer[] = [bkhd];
+  const offs: number[] = [];
+  let dataStart = 0;
+
+  if (tracks.length > 0) {
+    const didxBody = Buffer.alloc(tracks.length * 12);
+    const dataParts: Buffer[] = [];
+    let off = 0;
+    tracks.forEach((t, i) => {
+      if (i > 0 && off % 16 !== 0) {
+        const pad = 16 - (off % 16);
+        dataParts.push(Buffer.alloc(pad));
+        off += pad;
+      }
+      offs.push(off);
+      didxBody.writeUInt32LE(t.id, i * 12);
+      didxBody.writeUInt32LE(off, i * 12 + 4);
+      didxBody.writeUInt32LE(t.wem.length, i * 12 + 8);
+      dataParts.push(t.wem);
+      off += t.wem.length;
+    });
+    const didxHdr = Buffer.alloc(8);
+    didxHdr.write('DIDX', 0, 'ascii');
+    didxHdr.writeUInt32LE(didxBody.length, 4);
+    const dataBody = Buffer.concat(dataParts);
+    const dataHdr = Buffer.alloc(8);
+    dataHdr.write('DATA', 0, 'ascii');
+    dataHdr.writeUInt32LE(dataBody.length, 4);
+    dataStart = bkhd.length + 8 + didxBody.length + 8;
+    parts.push(didxHdr, didxBody, dataHdr, dataBody);
+  }
+
+  const hircObjs = hircFn(dataStart, offs);
+  const cnt = Buffer.alloc(4);
+  cnt.writeUInt32LE(hircObjs.length, 0);
+  const hircBody = Buffer.concat([cnt, ...hircObjs]);
+  const hircHdr = Buffer.alloc(8);
+  hircHdr.write('HIRC', 0, 'ascii');
+  hircHdr.writeUInt32LE(hircBody.length, 4);
+  parts.push(hircHdr, hircBody);
+  return Buffer.concat(parts);
+}
+
 function makeSyntheticPck(
   banks: Array<{ id: number; langId: number; data: Buffer }>,
   wems: Array<{ id: number; langId: number; data: Buffer }>
@@ -640,5 +736,116 @@ describe('Wwise Binary Engine & CLI Pipeline', () => {
     expect(refreshed[0].entries.find((e) => e.id === 920002)?.wwiseContext?.eventNames).toEqual([
       'Play_Flintlock_Shot',
     ]);
+  });
+
+  it('writes 16-byte JUNK-aligned PCM WEMs and patches Wwise v88 HIRC (st=0, st=1, st=2 prefetch)', () => {
+    const pcmWem = buildWwisePcmWem(makePcmWav(4800, 440, 48000));
+    expect(pcmWem.toString('ascii', 44, 48)).toBe('JUNK');
+    expect(pcmWem.readUInt32LE(48)).toBe(4);
+    expect(pcmWem.toString('ascii', 56, 60)).toBe('data');
+
+    const vorb1 = makeFakeVorbisWem(200);
+    const vorb2 = makeFakeVorbisWem(300);
+    const fullPrefetchVorb = makeFakeVorbisWem(4000);
+    const prefetchSnippet = Buffer.from(fullPrefetchVorb.subarray(0, 500));
+    const pureStreamVorb = makeFakeVorbisWem(2000);
+
+    const mediaBank = makeV88Bnk(
+      381370003,
+      [
+        { id: 1001, wem: vorb1 },
+        { id: 1002, wem: vorb2 },
+        { id: 2001, wem: prefetchSnippet },
+      ],
+      (ds, offs) => [
+        makeV88HircSound(5001, 0x00040001, 0, 1001, 381370003, ds + offs[0], vorb1.length),
+        makeV88HircSound(5002, 0x00040001, 0, 1002, 381370003, ds + offs[1], vorb2.length),
+        makeV88HircSound(5003, 0x00040001, 2, 2001, 2001, 0, prefetchSnippet.length),
+      ]
+    );
+    const eventBank = makeV88Bnk(202584599, [], () => [
+      makeV88HircSound(6001, 0x00040001, 1, 3001, 3001, 0, 0),
+    ]);
+
+    const pckPath = path.join(tmpDir, 'acu_v88_test.pck');
+    const outPath = path.join(tmpDir, 'acu_v88_repacked.pck');
+    fs.writeFileSync(
+      pckPath,
+      makeSyntheticPck(
+        [
+          { id: 381370003, langId: 0, data: mediaBank },
+          { id: 202584599, langId: 0, data: eventBank },
+        ],
+        [
+          { id: 2001, langId: 0, data: fullPrefetchVorb },
+          { id: 3001, langId: 0, data: pureStreamVorb },
+        ]
+      )
+    );
+
+    const newPcm1 = buildWwisePcmWem(makePcmWav(12000, 440, 48000));
+    const newPcmPrefetch = buildWwisePcmWem(makePcmWav(24000, 660, 48000));
+    const newPcmStream = buildWwisePcmWem(makePcmWav(16000, 880, 48000));
+
+    const res = repackPckFile({
+      sourcePath: pckPath,
+      outputPath: outPath,
+      wemReplacementsByIndex: new Map([
+        [0, newPcmPrefetch],
+        [1, newPcmStream],
+      ]),
+      embeddedBankWemReplacements: new Map([[0, new Map([[1001, newPcm1]])]]),
+    });
+
+    expect(res.prefetchSyncedCount).toBe(1);
+    expect(res.hircPatchedObjects).toBeGreaterThanOrEqual(4);
+    expect(res.warnings).toHaveLength(0);
+
+    const outBuf = fs.readFileSync(outPath);
+    const reparsed = parsePckFile(outPath);
+    const b0Buf = outBuf.subarray(
+      reparsed.banks[0].byteOffset,
+      reparsed.banks[0].byteOffset + reparsed.banks[0].size
+    );
+    const b1Buf = outBuf.subarray(
+      reparsed.banks[1].byteOffset,
+      reparsed.banks[1].byteOffset + reparsed.banks[1].size
+    );
+    const b0 = parseBnkBuffer(b0Buf);
+    const b1 = parseBnkBuffer(b1Buf);
+
+    const d1001 = b0.entries.find((e) => e.id === 1001)!;
+    const d1002 = b0.entries.find((e) => e.id === 1002)!;
+    const d2001 = b0.entries.find((e) => e.id === 2001)!;
+    expect(d1001.size).toBe(newPcm1.length);
+    expect(d2001.size).toBeGreaterThanOrEqual(8192);
+    expect(d2001.size).toBeLessThan(newPcmPrefetch.length);
+    expect(
+      b0Buf
+        .subarray(d2001.dataAbsoluteOffset, d2001.dataAbsoluteOffset + d2001.size)
+        .equals(newPcmPrefetch.subarray(0, d2001.size))
+    ).toBe(true);
+
+    const readObj = (h: Buffer, idx: number) => {
+      let p = 4;
+      for (let i = 0; i < idx; i++) p += 5 + h.readUInt32LE(p + 1);
+      return h.subarray(p + 9, p + 5 + h.readUInt32LE(p + 1));
+    };
+    const h0 = b0.chunks.find((c) => c.tag === 'HIRC')!.data;
+    const s1001 = readObj(h0, 0);
+    const s1002 = readObj(h0, 1);
+    const s2001 = readObj(h0, 2);
+    expect(s1001.readUInt32LE(0)).toBe(0x00010001);
+    expect(s1001.readUInt32LE(16)).toBe(d1001.dataAbsoluteOffset);
+    expect(s1001.readUInt32LE(20)).toBe(d1001.size);
+    expect(s1002.readUInt32LE(0)).toBe(0x00040001);
+    expect(s1002.readUInt32LE(16)).toBe(d1002.dataAbsoluteOffset);
+    expect(s1002.readUInt32LE(20)).toBe(d1002.size);
+    expect(s2001.readUInt32LE(0)).toBe(0x00010001);
+    expect(s2001.readUInt32LE(16)).toBe(0);
+    expect(s2001.readUInt32LE(20)).toBe(d2001.size);
+
+    const h1 = b1.chunks.find((c) => c.tag === 'HIRC')!.data;
+    expect(readObj(h1, 0).readUInt32LE(0)).toBe(0x00010001);
   });
 });

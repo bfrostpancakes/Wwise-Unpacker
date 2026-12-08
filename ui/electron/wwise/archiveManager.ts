@@ -772,13 +772,41 @@ export class ArchiveManager {
         },
       });
 
+      const warnings = [...encoded.warnings, ...rebuilt.warnings];
+      if (rebuilt.modifiedBankIds.length > 0) {
+        const modBankSet = new Set(rebuilt.modifiedBankIds);
+        const referencingArchives = new Set<string>();
+        for (const [otherId, otherState] of this.states.entries()) {
+          if (otherId === req.archiveId) continue;
+          for (const g of otherState.hircGraphs) {
+            if (g.bankVersion > 0 && g.bankVersion <= 89) {
+              for (const snd of g.sounds) {
+                if (!snd.sourceRefs) continue;
+                for (const ref of snd.sourceRefs) {
+                  if (ref.streamType === 0 && modBankSet.has(ref.fileId)) {
+                    referencingArchives.add(otherState.archive.name);
+                  }
+                }
+              }
+            }
+          }
+        }
+        if (referencingArchives.size > 0) {
+          warnings.push(
+            `Modified embedded SoundBank(s) are also referenced via cross-archive HIRC offsets from: ${Array.from(
+              referencingArchives
+            ).join(', ')}. Sounds triggered from those archives may require matching original byte layout.`
+          );
+        }
+      }
+
       return {
         outputPath: req.outputPath,
         backupPath,
         replacedCount: rebuilt.replacedCount,
         totalSize: rebuilt.totalSize,
         encoderUsed: encoded.encoderUsed,
-        warnings: encoded.warnings,
+        warnings,
       };
     } finally {
       try {

@@ -1,10 +1,18 @@
 import { WwiseContainerKind } from '../../shared/types';
 
+export interface HircSourceRef {
+  sourceId: number;
+  fileId: number;
+  streamType: number;
+  pluginId: number;
+}
+
 export interface HircSoundNode {
   objectId: number;
   bankId: number;
   bankVersion: number;
   sourceIds: number[];
+  sourceRefs?: HircSourceRef[];
   directParentId: number;
   overrideBusId: number;
   isMusicTrack: boolean;
@@ -60,6 +68,11 @@ function readU16(buf: Buffer, offset: number, le: boolean): number {
 
 function readU32(buf: Buffer, offset: number, le: boolean): number {
   return le ? buf.readUInt32LE(offset) : buf.readUInt32BE(offset);
+}
+
+function writeU32(buf: Buffer, value: number, offset: number, le: boolean): void {
+  if (le) buf.writeUInt32LE(value >>> 0, offset);
+  else buf.writeUInt32BE(value >>> 0, offset);
 }
 
 function containerKindForType(hircType: number): WwiseContainerKind | null {
@@ -243,22 +256,28 @@ function parseSoundObject(
   const isLegacyLayout = bankVersion > 0 && bankVersion <= 89;
 
   let sourceId = 0;
+  let fileId = 0;
+  let streamType = 0;
   let afterSourceOffset = 0;
 
   if (isLegacyLayout) {
     if (payload.length < 17) return null;
-    const streamType = readU32(payload, 4, le);
+    streamType = readU32(payload, 4, le);
     if (streamType > 4) return null;
     sourceId = readU32(payload, 8, le) || readU32(payload, 12, le);
-    let pos = streamType !== 2 ? 25 : 17;
+    fileId = readU32(payload, 12, le);
+    // In Wwise <= v89 (e.g. AC Unity v88):
+    // 0 = Data/In-Memory (25B), 1 = Streaming (17B), 2 = PrefetchStreaming (25B)
+    let pos = streamType === 1 ? 17 : 25;
     if (pluginType === 2 && pos + 4 <= payload.length) {
       pos += 4 + readU32(payload, pos, le);
     }
     afterSourceOffset = pos;
   } else {
-    const streamType = payload[4];
+    streamType = payload[4];
     if (streamType > 4) return null;
     sourceId = readU32(payload, 5, le);
+    fileId = sourceId;
     let pos = 14;
     if (pluginType === 2 && pos + 4 <= payload.length) {
       pos += 4 + readU32(payload, pos, le);
@@ -274,6 +293,7 @@ function parseSoundObject(
     bankId,
     bankVersion,
     sourceIds: [sourceId],
+    sourceRefs: [{ sourceId, fileId, streamType, pluginId: ulPluginId }],
     directParentId: nodeBase?.directParentId ?? 0,
     overrideBusId: nodeBase?.overrideBusId ?? 0,
     isMusicTrack: false,
@@ -298,6 +318,7 @@ function parseMusicTrackObject(
 
   const isLegacyLayout = bankVersion > 0 && bankVersion <= 89;
   const sourceIds: number[] = [];
+  const sourceRefs: HircSourceRef[] = [];
 
   for (let i = 0; i < numSources; i++) {
     if (isLegacyLayout) {
@@ -306,8 +327,12 @@ function parseMusicTrackObject(
       const streamType = readU32(payload, pos + 4, le);
       if (streamType > 4) break;
       const srcId = readU32(payload, pos + 8, le);
-      if (srcId !== 0) sourceIds.push(srcId);
-      pos += streamType !== 2 ? 25 : 17;
+      const fileId = readU32(payload, pos + 12, le);
+      if (srcId !== 0) {
+        sourceIds.push(srcId);
+        sourceRefs.push({ sourceId: srcId, fileId, streamType, pluginId });
+      }
+      pos += streamType === 1 ? 17 : 25;
       if ((pluginId & 0x0f) === 2 && pos + 4 <= payload.length) {
         pos += 4 + readU32(payload, pos, le);
       }
@@ -317,7 +342,10 @@ function parseMusicTrackObject(
       const streamType = payload[pos + 4];
       if (streamType > 4) break;
       const srcId = readU32(payload, pos + 5, le);
-      if (srcId !== 0) sourceIds.push(srcId);
+      if (srcId !== 0) {
+        sourceIds.push(srcId);
+        sourceRefs.push({ sourceId: srcId, fileId: srcId, streamType, pluginId });
+      }
       pos += 14;
       if ((pluginId & 0x0f) === 2 && pos + 4 <= payload.length) {
         pos += 4 + readU32(payload, pos, le);
@@ -346,6 +374,7 @@ function parseMusicTrackObject(
     bankId,
     bankVersion,
     sourceIds,
+    sourceRefs,
     directParentId,
     overrideBusId,
     isMusicTrack: true,
@@ -485,6 +514,244 @@ export function parseHircChunk(
   }
 
   return { bankId, bankVersion, sounds, containers, actions, events, busIds: Array.from(busIds) };
+}
+
+export interface BankMediaPatchEntry {
+  /** Absolute byte offset of the WEM inside the .bnk file (DATA body start + DIDX offset) */
+  bnkByteOffset: number;
+  /** New WEM byte length in DIDX/DATA */
+  size: number;
+  /** Previous WEM byte length in DIDX/DATA before repacking */
+  oldSize: number;
+  /** Target Wwise ulPluginID if this media entry was replaced with a recognized WEM codec */
+  pluginId?: number;
+}
+
+export interface HircPatchOptions {
+  /** Map<bankId, Map<mediaId, BankMediaPatchEntry>> for all modified SoundBanks in scope */
+  bankMediaLayouts: Map<number, Map<number, BankMediaPatchEntry>>;
+  /** Map<sourceId, targetPluginId> for all replaced WEMs (embedded or streamed) */
+  replacedPluginBySourceId: Map<number, number>;
+}
+
+export interface HircPatchResult {
+  buffer: Buffer;
+  patchedObjects: number;
+  patchedSourceIds: Set<number>;
+}
+
+interface HircSectionSlice {
+  type: number;
+  payloadStart: number;
+  payloadEnd: number;
+}
+
+function scanValidatedHircSections(buf: Buffer, le: boolean): HircSectionSlice[] | null {
+  if (buf.length < 4) return null;
+  const itemCount = readU32(buf, 0, le);
+  if (itemCount === 0 || itemCount > 500000) return null;
+
+  const sections: HircSectionSlice[] = [];
+  let pos = 4;
+  for (let i = 0; i < itemCount; i++) {
+    if (pos + 9 > buf.length) return null;
+    const type = buf[pos];
+    const sectionSize = readU32(buf, pos + 1, le);
+    if (sectionSize < 4 || pos + 5 + sectionSize > buf.length) return null;
+    sections.push({
+      type,
+      payloadStart: pos + 9,
+      payloadEnd: pos + 5 + sectionSize,
+    });
+    pos += 5 + sectionSize;
+  }
+  return sections;
+}
+
+function patchHircSourceRecord(
+  buf: Buffer,
+  recStart: number,
+  recMaxEnd: number,
+  le: boolean,
+  bankVersion: number,
+  bankId: number,
+  opts: HircPatchOptions,
+  writeFieldU32: (offset: number, newVal: number) => boolean
+): { nextOffset: number; changed: boolean; sourceId: number } | null {
+  if (recStart + 14 > recMaxEnd) return null;
+
+  const currentPluginId = readU32(buf, recStart, le);
+  const pluginType = currentPluginId & 0x0f;
+  let changed = false;
+
+  if (bankVersion > 0 && bankVersion <= 89) {
+    if (recStart + 17 > recMaxEnd) return null;
+    const streamType = readU32(buf, recStart + 4, le);
+    if (streamType > 4) return null;
+    const structSize = streamType === 1 ? 17 : 25;
+    if (recStart + structSize > recMaxEnd) return null;
+
+    const sourceId = readU32(buf, recStart + 8, le);
+    const fileId = readU32(buf, recStart + 12, le);
+    let nextOffset = recStart + structSize;
+    if (pluginType === 2 && nextOffset + 4 <= recMaxEnd) {
+      nextOffset += 4 + readU32(buf, nextOffset, le);
+    }
+
+    if (pluginType === 1 && sourceId !== 0) {
+      if (streamType === 0) {
+        const media = opts.bankMediaLayouts.get(fileId)?.get(sourceId);
+        if (media) {
+          if (writeFieldU32(recStart + 16, media.bnkByteOffset)) changed = true;
+          if (writeFieldU32(recStart + 20, media.size)) changed = true;
+          const targetPlugin = media.pluginId ?? opts.replacedPluginBySourceId.get(sourceId);
+          if (targetPlugin !== undefined && writeFieldU32(recStart, targetPlugin)) changed = true;
+        }
+      } else if (streamType === 1) {
+        const targetPlugin = opts.replacedPluginBySourceId.get(sourceId);
+        if (targetPlugin !== undefined && writeFieldU32(recStart, targetPlugin)) changed = true;
+      } else if (streamType === 2) {
+        const media = opts.bankMediaLayouts.get(bankId)?.get(sourceId);
+        if (media && writeFieldU32(recStart + 20, media.size)) changed = true;
+        const targetPlugin = media?.pluginId ?? opts.replacedPluginBySourceId.get(sourceId);
+        if (targetPlugin !== undefined && writeFieldU32(recStart, targetPlugin)) changed = true;
+      }
+    }
+    return { nextOffset, changed, sourceId };
+  }
+
+  const streamType = buf[recStart + 4];
+  if (streamType > 4) return null;
+  const sourceId = readU32(buf, recStart + 5, le);
+
+  if (bankVersion >= 90 && bankVersion <= 112) {
+    const fileId = readU32(buf, recStart + 9, le);
+    const hasMemFields = streamType !== 2 && recStart + 22 <= recMaxEnd;
+    let nextOffset = recStart + (hasMemFields ? 22 : 14);
+    if (pluginType === 2 && nextOffset + 4 <= recMaxEnd) {
+      nextOffset += 4 + readU32(buf, nextOffset, le);
+    }
+    if (pluginType === 1 && sourceId !== 0) {
+      const media =
+        streamType === 0
+          ? opts.bankMediaLayouts.get(fileId)?.get(sourceId)
+          : streamType === 1
+            ? opts.bankMediaLayouts.get(bankId)?.get(sourceId)
+            : undefined;
+      const targetPlugin = media?.pluginId ?? opts.replacedPluginBySourceId.get(sourceId);
+      if (targetPlugin !== undefined && writeFieldU32(recStart, targetPlugin)) changed = true;
+      if (media && hasMemFields) {
+        const origMemSize = readU32(buf, recStart + 17, le);
+        if (origMemSize > 0 && origMemSize === media.oldSize) {
+          if (streamType === 0 && writeFieldU32(recStart + 13, media.bnkByteOffset)) changed = true;
+          if (writeFieldU32(recStart + 17, media.size)) changed = true;
+        }
+      }
+    }
+    return { nextOffset, changed, sourceId };
+  }
+
+  let nextOffset = recStart + 14;
+  if (pluginType === 2 && nextOffset + 4 <= recMaxEnd) {
+    nextOffset += 4 + readU32(buf, nextOffset, le);
+  }
+  if (pluginType === 1 && sourceId !== 0) {
+    const media = opts.bankMediaLayouts.get(bankId)?.get(sourceId);
+    const targetPlugin = media?.pluginId ?? opts.replacedPluginBySourceId.get(sourceId);
+    if (targetPlugin !== undefined && writeFieldU32(recStart, targetPlugin)) changed = true;
+    if (media) {
+      const origMemSize = readU32(buf, recStart + 9, le);
+      if (origMemSize > 0 && origMemSize === media.oldSize) {
+        if (writeFieldU32(recStart + 9, media.size)) changed = true;
+      }
+    }
+  }
+  return { nextOffset, changed, sourceId };
+}
+
+/**
+ * Patches `CAkSound` (0x02) and `CAkMusicTrack` (0x0b) `AkBankSourceData` headers inside
+ * a Wwise `HIRC` chunk so runtime codec IDs (`ulPluginID`), in-bank offsets (`uFileOffset`),
+ * and in-memory/prefetch byte sizes (`uInMemoryMediaSize`) stay synchronized after repacking.
+ *
+ * Copy-on-write: returns the original `buf` unchanged if no fields need updating or if
+ * the chunk is not a valid Wwise HIRC table.
+ */
+export function patchHircChunk(
+  buf: Buffer,
+  le: boolean,
+  bankVersion: number,
+  bankId: number,
+  opts: HircPatchOptions
+): HircPatchResult {
+  const patchedSourceIds = new Set<number>();
+  if (opts.bankMediaLayouts.size === 0 && opts.replacedPluginBySourceId.size === 0) {
+    return { buffer: buf, patchedObjects: 0, patchedSourceIds };
+  }
+
+  const sections = scanValidatedHircSections(buf, le);
+  if (!sections) return { buffer: buf, patchedObjects: 0, patchedSourceIds };
+
+  let out: Buffer | null = null;
+  let patchedObjects = 0;
+
+  const writeFieldU32 = (offset: number, newVal: number): boolean => {
+    const target = newVal >>> 0;
+    if (readU32(out ?? buf, offset, le) === target) return false;
+    if (!out) out = Buffer.from(buf);
+    writeU32(out, target, offset, le);
+    return true;
+  };
+
+  const isLegacyV89 = bankVersion > 0 && bankVersion <= 89;
+
+  for (const sec of sections) {
+    if (sec.type === HIRC_TYPE_SOUND) {
+      const res = patchHircSourceRecord(
+        buf,
+        sec.payloadStart,
+        sec.payloadEnd,
+        le,
+        bankVersion,
+        bankId,
+        opts,
+        writeFieldU32
+      );
+      if (res?.changed) {
+        patchedObjects++;
+        if (res.sourceId) patchedSourceIds.add(res.sourceId);
+      }
+    } else if (sec.type === HIRC_TYPE_MUSIC_TRACK) {
+      let pos = sec.payloadStart + (isLegacyV89 ? 0 : 1);
+      if (pos + 4 > sec.payloadEnd) continue;
+      const numSources = readU32(buf, pos, le);
+      if (numSources === 0 || numSources > 256) continue;
+      pos += 4;
+
+      let trackChanged = false;
+      for (let i = 0; i < numSources; i++) {
+        const res = patchHircSourceRecord(
+          buf,
+          pos,
+          sec.payloadEnd,
+          le,
+          bankVersion,
+          bankId,
+          opts,
+          writeFieldU32
+        );
+        if (!res || res.nextOffset <= pos) break;
+        if (res.changed) {
+          trackChanged = true;
+          if (res.sourceId) patchedSourceIds.add(res.sourceId);
+        }
+        pos = res.nextOffset;
+      }
+      if (trackChanged) patchedObjects++;
+    }
+  }
+
+  return { buffer: out ?? buf, patchedObjects, patchedSourceIds };
 }
 
 

@@ -37,6 +37,116 @@ export function classifyWemFormatTag(formatTag: number): WemCodec {
   }
 }
 
+/**
+ * Maps a Wwise `.wem` RIFF `fmt ` formatTag to its runtime `AkBankSourceData.ulPluginID`
+ * (`(codecId << 16) | (companyId << 4) | AkPluginTypeCodec(1)`).
+ */
+export function wemFormatTagToPluginId(formatTag: number): number | null {
+  switch (formatTag) {
+    case 0x0001:
+    case 0xfffe:
+      return 0x00010001; // AKCODECID_PCM (1)
+    case 0x0002:
+    case 0x0069:
+      return 0x00020001; // AKCODECID_ADPCM (2)
+    case 0xffff:
+      return 0x00040001; // AKCODECID_VORBIS (4)
+    case 0xaac0:
+      return 0x000a0001; // AKCODECID_AAC (10)
+    case 0x3039:
+      return 0x00110001; // AKCODECID_OPUSNX (17)
+    case 0x3040:
+      return 0x00130001; // AKCODECID_OPUS (19)
+    case 0x8311:
+      return 0x00130001; // AKCODECID_PTADPCM (19)
+    case 0x3041:
+      return 0x00140001; // AKCODECID_OPUS_WEM (20)
+    default:
+      return null;
+  }
+}
+
+/**
+ * Resolves the target Wwise `ulPluginID` for a replacement `.wem` buffer.
+ * Returns null if the buffer is not a recognized Wwise codec stream.
+ */
+export function resolveWemPluginId(wemBuf: Buffer): number | null {
+  const info = inspectWemBuffer(wemBuf, wemBuf.length);
+  if (!info.isValid) return null;
+  return wemFormatTagToPluginId(info.formatTag);
+}
+
+/**
+ * Classifies a Wwise `ulPluginID` codec value (with pluginType == 1) into a WemCodec family.
+ */
+export function classifyWwisePluginId(pluginId: number): WemCodec {
+  if ((pluginId & 0x0f) !== 1) return 'unknown';
+  const codecId = (pluginId >>> 16) & 0xffff;
+  switch (codecId) {
+    case 1:
+      return 'pcm';
+    case 2:
+      return 'adpcm';
+    case 4:
+      return 'vorbis';
+    case 10:
+      return 'aac';
+    case 17:
+    case 20:
+      return 'opus';
+    case 19:
+      // 19 is shared historically by Wwise Opus (2019.2) and Switch PTADPCM
+      return 'opus';
+    default:
+      return 'unknown';
+  }
+}
+
+/**
+ * Computes an engine-safe prefetch byte prefix length for a `PrefetchStreaming` WEM.
+ * Ensures the entire header is included and PCM payloads stay aligned to `blockAlign`.
+ */
+export function computeWemPrefetchLength(wemBuf: Buffer, originalPrefetchSize: number): number {
+  if (wemBuf.length === 0) return 0;
+  const info = inspectWemBuffer(wemBuf, wemBuf.length);
+  if (!info.isValid) {
+    return Math.min(wemBuf.length, Math.max(64, originalPrefetchSize));
+  }
+
+  const le = info.endian === 'little';
+  let dataPayloadStart = 64;
+  let blockAlign = Math.max(1, info.channels * Math.max(1, Math.floor(info.bitsPerSample / 8)));
+  let pos = 12;
+  while (pos + 8 <= wemBuf.length) {
+    const id = wemBuf.toString('ascii', pos, pos + 4);
+    const size = readU32(wemBuf, pos + 4, le);
+    const bodyStart = pos + 8;
+    if (id === 'fmt ' && bodyStart + 16 <= wemBuf.length) {
+      const ba = readU16(wemBuf, bodyStart + 12, le);
+      if (ba > 0) blockAlign = ba;
+    } else if (id === 'data') {
+      dataPayloadStart = bodyStart;
+      break;
+    }
+    const next = bodyStart + size + (size & 1);
+    if (next <= pos) break;
+    pos = next;
+  }
+
+  if (info.codec === 'pcm') {
+    const minTarget = Math.max(originalPrefetchSize, dataPayloadStart + 8192);
+    if (wemBuf.length <= minTarget) return wemBuf.length;
+    const sampleBytes = Math.max(blockAlign, minTarget - dataPayloadStart);
+    const alignedSamples = Math.floor(sampleBytes / blockAlign) * blockAlign;
+    return Math.min(wemBuf.length, dataPayloadStart + Math.max(blockAlign, alignedSamples));
+  }
+
+  // Compressed codecs (Vorbis, Opus, ADPCM): include at least original prefetch size or 16 KB
+  // so seek tables and codec setup packets remain intact in the prefetch snippet.
+  const target = Math.max(originalPrefetchSize, dataPayloadStart + 16384);
+  return Math.min(wemBuf.length, target);
+}
+
 function readU16(buf: Buffer, offset: number, le: boolean): number {
   return le ? buf.readUInt16LE(offset) : buf.readUInt16BE(offset);
 }
@@ -438,14 +548,24 @@ export function buildWwisePcmWem(pcmWav: Buffer): Buffer {
   fmtChunk.writeUInt16LE(0, 26);
   fmtChunk.writeUInt32LE(channelMask, 28);
 
+  // Official Wwise PCM .wem files include a 12-byte JUNK chunk (size = 4) between
+  // `fmt ` (ends at 44) and `data` (8-byte header) so PCM samples start at offset 64 (0x40),
+  // satisfying Wwise's 16-byte SIMD/DMA alignment requirement for in-memory SoundBank PCM.
+  const junkChunk = Buffer.alloc(12);
+  junkChunk.write('JUNK', 0, 'ascii');
+  junkChunk.writeUInt32LE(4, 4);
+
   const dataHeader = Buffer.alloc(8);
   dataHeader.write('data', 0, 'ascii');
   dataHeader.writeUInt32LE(audioData.length, 4);
 
   const riffHeader = Buffer.alloc(12);
   riffHeader.write('RIFF', 0, 'ascii');
-  riffHeader.writeUInt32LE(4 + fmtChunk.length + dataHeader.length + audioData.length, 4);
+  riffHeader.writeUInt32LE(
+    4 + fmtChunk.length + junkChunk.length + dataHeader.length + audioData.length,
+    4
+  );
   riffHeader.write('WAVE', 8, 'ascii');
 
-  return Buffer.concat([riffHeader, fmtChunk, dataHeader, audioData]);
+  return Buffer.concat([riffHeader, fmtChunk, junkChunk, dataHeader, audioData]);
 }

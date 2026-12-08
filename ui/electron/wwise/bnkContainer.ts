@@ -1,6 +1,13 @@
 import fs from 'node:fs';
-import { inspectWemBuffer, WemHeaderInfo } from './wemInspector';
-import { BankHircGraph, parseHircChunk, parseStidChunk } from './hircParser';
+import { inspectWemBuffer, resolveWemPluginId, WemHeaderInfo } from './wemInspector';
+import {
+  BankHircGraph,
+  BankMediaPatchEntry,
+  HircPatchOptions,
+  parseHircChunk,
+  parseStidChunk,
+  patchHircChunk,
+} from './hircParser';
 
 export interface BnkChunk {
   tag: string;
@@ -249,24 +256,49 @@ export function extractWemFromBnk(buf: Buffer, entry: BnkMediaEntry): Buffer {
   );
 }
 
+export interface RepackBnkResult {
+  buffer: Buffer;
+  replacedCount: number;
+  bankId: number;
+  bankVersion: number;
+  mediaLayout: Map<number, BankMediaPatchEntry>;
+  hircPatchedObjects: number;
+}
+
 /**
  * Rebuilds a Wwise .bnk SoundBank with replacement WEM payloads (keyed by Wwise ShortID).
- * Supports replacement audio of any size, recalculating DIDX offsets and 16-byte DATA alignment
- * while keeping BKHD, HIRC, STID, and all other chunks bit-identical.
+ * Supports replacement audio of any size, recalculating DIDX offsets, 16-byte DATA alignment,
+ * and synchronizing HIRC `AkBankSourceData` headers (`ulPluginID`, `uFileOffset`,
+ * `uInMemoryMediaSize`) while keeping BKHD, STID, and all other chunks bit-identical.
  */
 export function repackBnkBuffer(
   originalBuf: Buffer,
-  replacements: Map<number, Buffer>
-): { buffer: Buffer; replacedCount: number } {
+  replacements: Map<number, Buffer>,
+  extraHircPatch?: Partial<HircPatchOptions>
+): RepackBnkResult {
   const parsed = parseBnkBuffer(originalBuf);
   const le = parsed.endian === 'little';
+  const mediaLayout = new Map<number, BankMediaPatchEntry>();
 
   if (parsed.entries.length === 0 || !parsed.hasData) {
-    return { buffer: Buffer.from(originalBuf), replacedCount: 0 };
+    return {
+      buffer: Buffer.from(originalBuf),
+      replacedCount: 0,
+      bankId: parsed.bankId,
+      bankVersion: parsed.bankVersion,
+      mediaLayout,
+      hircPatchedObjects: 0,
+    };
   }
 
   let replacedCount = 0;
-  const newDidxEntries: Array<{ id: number; offset: number; size: number }> = [];
+  const newDidxEntries: Array<{
+    id: number;
+    offset: number;
+    size: number;
+    oldSize: number;
+    pluginId?: number;
+  }> = [];
   const dataParts: Buffer[] = [];
   let runningOffset = 0;
 
@@ -274,7 +306,11 @@ export function repackBnkBuffer(
     const entry = parsed.entries[i];
     const replacement = replacements.get(entry.id);
     const payload = replacement ?? extractWemFromBnk(originalBuf, entry);
-    if (replacement) replacedCount++;
+    let pluginId: number | undefined;
+    if (replacement) {
+      replacedCount++;
+      pluginId = resolveWemPluginId(replacement) ?? undefined;
+    }
 
     // Align subsequent entries to 16-byte boundaries (Wwise engine requirement)
     if (i > 0) {
@@ -290,6 +326,8 @@ export function repackBnkBuffer(
       id: entry.id,
       offset: runningOffset,
       size: payload.length,
+      oldSize: entry.size,
+      pluginId,
     });
     dataParts.push(payload);
     runningOffset += payload.length;
@@ -305,6 +343,47 @@ export function repackBnkBuffer(
   }
 
   const newDataBuf = Buffer.concat(dataParts);
+
+  // Compute exact byte offset of the DATA chunk body inside the rebuilt .bnk
+  let dataChunkBodyStart = 0;
+  let runningChunkPos = 0;
+  for (const chunk of parsed.chunks) {
+    const bodyLen =
+      chunk.tag === 'DIDX'
+        ? newDidxBuf.length
+        : chunk.tag === 'DATA'
+          ? newDataBuf.length
+          : chunk.data.length;
+    if (chunk.tag === 'DATA') {
+      dataChunkBodyStart = runningChunkPos + 8;
+      break;
+    }
+    runningChunkPos += 8 + bodyLen;
+  }
+
+  const replacedPluginBySourceId = new Map<number, number>(
+    extraHircPatch?.replacedPluginBySourceId ?? []
+  );
+  for (const e of newDidxEntries) {
+    mediaLayout.set(e.id, {
+      bnkByteOffset: dataChunkBodyStart + e.offset,
+      size: e.size,
+      oldSize: e.oldSize,
+      pluginId: e.pluginId,
+    });
+    if (e.pluginId !== undefined) {
+      replacedPluginBySourceId.set(e.id, e.pluginId);
+    }
+  }
+
+  const bankMediaLayouts = new Map<number, Map<number, BankMediaPatchEntry>>(
+    extraHircPatch?.bankMediaLayouts ?? []
+  );
+  if (parsed.bankId !== 0) {
+    bankMediaLayouts.set(parsed.bankId, mediaLayout);
+  }
+
+  let hircPatchedObjects = 0;
   const outputChunks: Buffer[] = [];
 
   for (const chunk of parsed.chunks) {
@@ -313,6 +392,13 @@ export function repackBnkBuffer(
       body = newDidxBuf;
     } else if (chunk.tag === 'DATA') {
       body = newDataBuf;
+    } else if (chunk.tag === 'HIRC') {
+      const patched = patchHircChunk(body, le, parsed.bankVersion, parsed.bankId, {
+        bankMediaLayouts,
+        replacedPluginBySourceId,
+      });
+      body = patched.buffer;
+      hircPatchedObjects += patched.patchedObjects;
     }
 
     const header = Buffer.alloc(8);
@@ -324,5 +410,48 @@ export function repackBnkBuffer(
   return {
     buffer: Buffer.concat(outputChunks),
     replacedCount,
+    bankId: parsed.bankId,
+    bankVersion: parsed.bankVersion,
+    mediaLayout,
+    hircPatchedObjects,
+  };
+}
+
+/**
+ * Patches only the `HIRC` chunk of a SoundBank (e.g., an event-only or cross-referencing
+ * `.bnk` inside a `.pck`) without modifying `DIDX`, `DATA`, `BKHD`, or `STID`.
+ */
+export function patchBnkHircBuffer(
+  originalBuf: Buffer,
+  opts: HircPatchOptions
+): { buffer: Buffer; patchedObjects: number; patchedSourceIds: Set<number> } {
+  const parsed = parseBnkBuffer(originalBuf);
+  const le = parsed.endian === 'little';
+  let patchedObjects = 0;
+  const patchedSourceIds = new Set<number>();
+
+  const outputChunks: Buffer[] = [];
+  for (const chunk of parsed.chunks) {
+    let body = chunk.data;
+    if (chunk.tag === 'HIRC') {
+      const res = patchHircChunk(body, le, parsed.bankVersion, parsed.bankId, opts);
+      body = res.buffer;
+      patchedObjects += res.patchedObjects;
+      for (const sid of res.patchedSourceIds) patchedSourceIds.add(sid);
+    }
+    const header = Buffer.alloc(8);
+    header.write(chunk.tag, 0, 4, 'ascii');
+    writeU32(header, body.length, 4, le);
+    outputChunks.push(header, body);
+  }
+
+  if (patchedObjects === 0) {
+    return { buffer: originalBuf, patchedObjects: 0, patchedSourceIds };
+  }
+
+  return {
+    buffer: Buffer.concat(outputChunks),
+    patchedObjects,
+    patchedSourceIds,
   };
 }
