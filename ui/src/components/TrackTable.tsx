@@ -1,17 +1,24 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, ArrowUpDown, Search } from 'lucide-react';
 import { AudioEntry } from '../../shared/types';
 import { TrackRow } from './TrackRow';
 import { nextSortState, sortAudioEntries, SortField, SortState } from '../trackSorting';
+import {
+  computeScrollTopForRow,
+  getAdjacentTrackEntry,
+  KeyboardTargetLike,
+  shouldInterceptTrackTabKey,
+} from '../trackNavigation';
 
 interface TrackTableProps {
   entries: AudioEntry[];
   selectedUids: Set<string>;
   activeEntryUid: string | null;
   canRepack: boolean;
+  keyboardBlocked?: boolean;
   onToggleSelect: (uid: string) => void;
   onToggleSelectAll: (uids: string[], checked: boolean) => void;
-  onPlayEntry: (entry: AudioEntry) => void;
+  onPlayEntry: (entry: AudioEntry, options?: { debounceMs?: number }) => void;
   onRowDragActiveChange?: (active: boolean) => void;
   onDropReplacementOnRow: (
     entry: AudioEntry,
@@ -30,6 +37,7 @@ export const TrackTable: React.FC<TrackTableProps> = ({
   selectedUids,
   activeEntryUid,
   canRepack,
+  keyboardBlocked = false,
   onToggleSelect,
   onToggleSelectAll,
   onPlayEntry,
@@ -46,6 +54,7 @@ export const TrackTable: React.FC<TrackTableProps> = ({
   const [dragOverUid, setDragOverUid] = useState<string | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const focusRafRef = useRef<number | null>(null);
 
   useEffect(() => {
     onRowDragActiveChange?.(dragOverUid !== null);
@@ -90,6 +99,96 @@ export const TrackTable: React.FC<TrackTableProps> = ({
     () => sortAudioEntries(filtered, sortState.field, sortState.direction),
     [filtered, sortState]
   );
+
+  const hasActiveTrackInArchive = useMemo(
+    () => Boolean(activeEntryUid && entries.some((e) => e.uid === activeEntryUid)),
+    [entries, activeEntryUid]
+  );
+
+  const scrollRowIntoView = useCallback(
+    (rowIndex: number) => {
+      const container = containerRef.current;
+      if (!container) return;
+      const nextTop = computeScrollTopForRow({
+        rowIndex,
+        rowHeight: ROW_HEIGHT,
+        currentScrollTop: container.scrollTop,
+        viewportHeight: container.clientHeight || 520,
+        totalRows: sorted.length,
+        paddingRows: 1,
+      });
+      if (nextTop !== container.scrollTop) {
+        container.scrollTop = nextTop;
+        setScrollTop(nextTop);
+      }
+    },
+    [sorted.length]
+  );
+
+  const focusPlayButtonForUid = useCallback((uid: string) => {
+    if (focusRafRef.current !== null) {
+      window.cancelAnimationFrame(focusRafRef.current);
+    }
+    focusRafRef.current = window.requestAnimationFrame(() => {
+      focusRafRef.current = null;
+      const container = containerRef.current;
+      if (!container) return;
+      const buttons = container.querySelectorAll<HTMLButtonElement>('button[data-track-play-uid]');
+      for (const btn of buttons) {
+        if (btn.dataset.trackPlayUid === uid) {
+          btn.focus({ preventScroll: true });
+          break;
+        }
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (focusRafRef.current !== null) {
+        window.cancelAnimationFrame(focusRafRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        !shouldInterceptTrackTabKey({
+          key: e.key,
+          ctrlKey: e.ctrlKey,
+          altKey: e.altKey,
+          metaKey: e.metaKey,
+          keyboardBlocked,
+          hasActiveTrackInArchive,
+          visibleTrackCount: sorted.length,
+          target: e.target as KeyboardTargetLike | null,
+        })
+      ) {
+        return;
+      }
+
+      const step = e.shiftKey ? -1 : 1;
+      const next = getAdjacentTrackEntry(sorted, activeEntryUid, step);
+      if (!next) return;
+
+      e.preventDefault();
+      scrollRowIntoView(next.index);
+      onPlayEntry(next.entry, e.repeat ? { debounceMs: 90 } : undefined);
+      focusPlayButtonForUid(next.entry.uid);
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    keyboardBlocked,
+    hasActiveTrackInArchive,
+    sorted,
+    activeEntryUid,
+    scrollRowIntoView,
+    onPlayEntry,
+    focusPlayButtonForUid,
+  ]);
 
   const handleSortClick = (field: SortField) => {
     setSortState((prev) => nextSortState(prev, field));

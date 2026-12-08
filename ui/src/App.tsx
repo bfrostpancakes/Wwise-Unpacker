@@ -53,6 +53,16 @@ export default function App() {
   const dragDepthRef = useRef(0);
   const archivesRef = useRef<LoadedArchive[]>(archives);
   archivesRef.current = archives;
+  const previewReqIdRef = useRef(0);
+  const previewDebounceTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (previewDebounceTimerRef.current !== null) {
+        window.clearTimeout(previewDebounceTimerRef.current);
+      }
+    };
+  }, []);
 
   const resetDragState = useCallback(() => {
     dragDepthRef.current = 0;
@@ -158,22 +168,56 @@ export default function App() {
     [pushToast]
   );
 
-  const loadPreview = useCallback(async (entry: AudioEntry, mode: 'original' | 'replacement') => {
-    setActiveEntryUid(entry.uid);
-    setPreviewSource(mode);
-    setPreviewLoading(true);
-    setPreviewError(null);
-    try {
-      const override = mode === 'replacement' ? entry.replacementPath : null;
-      const res = await window.wwiseApi.previewEntry(entry.archiveId, entry.uid, override);
-      setPreviewUrl(res.url);
-    } catch (err) {
+  const loadPreview = useCallback(
+    (entry: AudioEntry, mode: 'original' | 'replacement', options?: { debounceMs?: number }) => {
+      if (previewDebounceTimerRef.current !== null) {
+        window.clearTimeout(previewDebounceTimerRef.current);
+        previewDebounceTimerRef.current = null;
+      }
+
+      const requestId = ++previewReqIdRef.current;
+      setActiveEntryUid(entry.uid);
+      setPreviewSource(mode);
       setPreviewUrl(null);
-      setPreviewError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setPreviewLoading(false);
-    }
-  }, []);
+      setPreviewLoading(true);
+      setPreviewError(null);
+
+      const runDecode = async () => {
+        try {
+          const override = mode === 'replacement' ? entry.replacementPath : null;
+          const res = await window.wwiseApi.previewEntry(entry.archiveId, entry.uid, override);
+          if (previewReqIdRef.current !== requestId) return;
+          setPreviewUrl(res.url);
+        } catch (err) {
+          if (previewReqIdRef.current !== requestId) return;
+          setPreviewUrl(null);
+          setPreviewError(err instanceof Error ? err.message : String(err));
+        } finally {
+          if (previewReqIdRef.current === requestId) {
+            setPreviewLoading(false);
+          }
+        }
+      };
+
+      const delay = options?.debounceMs ?? 0;
+      if (delay > 0) {
+        previewDebounceTimerRef.current = window.setTimeout(() => {
+          previewDebounceTimerRef.current = null;
+          void runDecode();
+        }, delay);
+      } else {
+        void runDecode();
+      }
+    },
+    []
+  );
+
+  const handlePlayEntry = useCallback(
+    (entry: AudioEntry, options?: { debounceMs?: number }) => {
+      loadPreview(entry, entry.replacementPath ? 'replacement' : 'original', options);
+    },
+    [loadPreview]
+  );
 
   const applyReplacements = useCallback(
     (items: PendingReplacement[]) => {
@@ -331,6 +375,17 @@ export default function App() {
 
   const handleRemoveArchive = async (id: string) => {
     await window.wwiseApi.removeArchive(id);
+    if (activeEntry?.archiveId === id) {
+      previewReqIdRef.current += 1;
+      if (previewDebounceTimerRef.current !== null) {
+        window.clearTimeout(previewDebounceTimerRef.current);
+        previewDebounceTimerRef.current = null;
+      }
+      setActiveEntryUid(null);
+      setPreviewUrl(null);
+      setPreviewLoading(false);
+      setPreviewError(null);
+    }
     setArchives((prev) => {
       const next = prev.filter((a) => a.id !== id);
       if (activeArchiveId === id) setActiveArchiveId(next[0]?.id ?? null);
@@ -446,6 +501,7 @@ export default function App() {
                   selectedUids={selectedUids}
                   activeEntryUid={activeEntryUid}
                   canRepack={activeArchive.canRepack}
+                  keyboardBlocked={Boolean(showSettings || showPackModal || currentOverwriteItem)}
                   onToggleSelect={(uid) =>
                     setSelectedUids((prev) => {
                       const next = new Set(prev);
@@ -460,9 +516,7 @@ export default function App() {
                       return next;
                     })
                   }
-                  onPlayEntry={(entry) =>
-                    loadPreview(entry, entry.replacementPath ? 'replacement' : 'original')
-                  }
+                  onPlayEntry={handlePlayEntry}
                   onRowDragActiveChange={setRowDragActive}
                   onDropReplacementOnRow={(entry, fp, name, size) =>
                     requestEntryReplacement(entry, fp, name, size)
