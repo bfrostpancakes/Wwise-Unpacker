@@ -2,13 +2,24 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it, expect, afterAll } from 'vitest';
-import { buildWwisePcmWem, inspectWemBuffer } from './wemInspector';
+import {
+  buildWwisePcmWem,
+  inspectWemBuffer,
+  isIeeeFloatWavHeader,
+  isWwiseStreamBuffer,
+  sanitizeFloatWavBuffer,
+} from './wemInspector';
 import { parseBnkBuffer, repackBnkBuffer } from './bnkContainer';
 import { parsePckFile } from './pckContainer';
 import { repackPckFile } from './pckRepacker';
 import { buildConversionSettingsWwu, buildWsourcesXml } from './wwiseCliEncoder';
 import { getResolvedTools, getToolStatus } from './toolPaths';
 import { ArchiveManager } from './archiveManager';
+import {
+  createAudioFileResponse,
+  parseByteRange,
+  resolveAudioProtocolPath,
+} from '../audioProtocol';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wwise-studio-test-'));
 
@@ -273,5 +284,174 @@ describe('Wwise Binary Engine & CLI Pipeline', () => {
     const verified = parsePckFile(repackedPath);
     expect(verified.wems[0].size).toBeGreaterThan(wemStream.length);
     expect(verified.banks[0].mediaEntries[0].size).toBeGreaterThan(wemInBank.length);
+  });
+
+  it('distinguishes Wwise streams saved as .wav from standard WAV / WAVE_FORMAT_EXTENSIBLE files', () => {
+    const stdPcm = makePcmWav(480, 440, 48000);
+    expect(isWwiseStreamBuffer(stdPcm, '.wav').isWwise).toBe(false);
+
+    const wwisePcmAsWav = buildWwisePcmWem(stdPcm);
+    const detPcm = isWwiseStreamBuffer(wwisePcmAsWav, '.wav');
+    expect(detPcm.isWwise).toBe(true);
+    expect(detPcm.reason).toBe('wwise-pcm-0xfffe');
+
+    // Wwise 0x0002 IMA ADPCM saved with .wav extension (fmtSize = 24, blockAlign = 36 * ch)
+    const wwiseIma = Buffer.alloc(44 + 8 + 72);
+    wwiseIma.write('RIFF', 0, 'ascii');
+    wwiseIma.writeUInt32LE(wwiseIma.length - 8, 4);
+    wwiseIma.write('WAVE', 8, 'ascii');
+    wwiseIma.write('fmt ', 12, 'ascii');
+    wwiseIma.writeUInt32LE(24, 16);
+    wwiseIma.writeUInt16LE(0x0002, 20);
+    wwiseIma.writeUInt16LE(2, 22);
+    wwiseIma.writeUInt32LE(48000, 24);
+    wwiseIma.writeUInt32LE(48000, 28);
+    wwiseIma.writeUInt16LE(72, 32);
+    wwiseIma.writeUInt16LE(4, 34);
+    wwiseIma.writeUInt16LE(6, 36);
+    wwiseIma.write('data', 44, 'ascii');
+    wwiseIma.writeUInt32LE(72, 48);
+    const detIma = isWwiseStreamBuffer(wwiseIma, '.wav');
+    expect(detIma.isWwise).toBe(true);
+    expect(detIma.reason).toBe('wwise-adpcm-0x0002');
+
+    // Standard Microsoft ADPCM (0x0002, fmtSize = 50, cbSize = 32, blockAlign = 512)
+    const msAdpcm = Buffer.alloc(12 + 8 + 50 + 8 + 16);
+    msAdpcm.write('RIFF', 0, 'ascii');
+    msAdpcm.writeUInt32LE(msAdpcm.length - 8, 4);
+    msAdpcm.write('WAVE', 8, 'ascii');
+    msAdpcm.write('fmt ', 12, 'ascii');
+    msAdpcm.writeUInt32LE(50, 16);
+    msAdpcm.writeUInt16LE(0x0002, 20);
+    msAdpcm.writeUInt16LE(2, 22);
+    msAdpcm.writeUInt32LE(44100, 24);
+    msAdpcm.writeUInt32LE(44100, 28);
+    msAdpcm.writeUInt16LE(512, 32);
+    msAdpcm.writeUInt16LE(4, 34);
+    msAdpcm.writeUInt16LE(32, 36);
+    msAdpcm.write('data', 70, 'ascii');
+    msAdpcm.writeUInt32LE(16, 74);
+    expect(isWwiseStreamBuffer(msAdpcm, '.wav').isWwise).toBe(false);
+
+    // Standard WAVE_FORMAT_EXTENSIBLE (0xFFFE, fmtSize = 40, cbSize = 22, MS GUID tail)
+    const stdExt = Buffer.alloc(12 + 8 + 40 + 8 + 16);
+    stdExt.write('RIFF', 0, 'ascii');
+    stdExt.writeUInt32LE(stdExt.length - 8, 4);
+    stdExt.write('WAVE', 8, 'ascii');
+    stdExt.write('fmt ', 12, 'ascii');
+    stdExt.writeUInt32LE(40, 16);
+    stdExt.writeUInt16LE(0xfffe, 20);
+    stdExt.writeUInt16LE(2, 22);
+    stdExt.writeUInt32LE(48000, 24);
+    stdExt.writeUInt32LE(48000 * 6, 28);
+    stdExt.writeUInt16LE(6, 32);
+    stdExt.writeUInt16LE(24, 34);
+    stdExt.writeUInt16LE(22, 36);
+    stdExt.writeUInt16LE(24, 38);
+    stdExt.writeUInt32LE(0x03, 40);
+    stdExt.writeUInt32LE(1, 44);
+    Buffer.from([0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71]).copy(
+      stdExt,
+      48
+    );
+    stdExt.write('data', 60, 'ascii');
+    stdExt.writeUInt32LE(16, 64);
+    expect(isWwiseStreamBuffer(stdExt, '.wav').isWwise).toBe(false);
+  });
+
+  it('sanitizes out-of-range and NaN IEEE float WAVs and normalizes dropped .wav previews', async () => {
+    const tools = getResolvedTools();
+    const numSamples = 2400;
+    const sampleRate = 48000;
+    const dataSize = numSamples * 4;
+    const floatWav = Buffer.alloc(44 + dataSize);
+    floatWav.write('RIFF', 0, 'ascii');
+    floatWav.writeUInt32LE(36 + dataSize, 4);
+    floatWav.write('WAVE', 8, 'ascii');
+    floatWav.write('fmt ', 12, 'ascii');
+    floatWav.writeUInt32LE(16, 16);
+    floatWav.writeUInt16LE(3, 20); // IEEE Float
+    floatWav.writeUInt16LE(1, 22);
+    floatWav.writeUInt32LE(sampleRate, 24);
+    floatWav.writeUInt32LE(sampleRate * 4, 28);
+    floatWav.writeUInt16LE(4, 32);
+    floatWav.writeUInt16LE(32, 34);
+    floatWav.write('data', 36, 'ascii');
+    floatWav.writeUInt32LE(dataSize, 40);
+    for (let i = 0; i < numSamples; i++) {
+      const v = i === 10 ? Number.NaN : Math.sin((2 * Math.PI * 440 * i) / sampleRate) * 12000;
+      floatWav.writeFloatLE(v, 44 + i * 4);
+    }
+
+    expect(isIeeeFloatWavHeader(floatWav)).toBe(true);
+    const sanitized = sanitizeFloatWavBuffer(floatWav);
+    expect(sanitized).not.toBeNull();
+    expect(sanitized!.readFloatLE(44 + 10 * 4)).toBe(0);
+    let maxSanitized = 0;
+    for (let i = 0; i < numSamples; i++) {
+      maxSanitized = Math.max(maxSanitized, Math.abs(sanitized!.readFloatLE(44 + i * 4)));
+    }
+    expect(maxSanitized).toBeGreaterThan(0.95);
+    expect(maxSanitized).toBeLessThanOrEqual(1.0);
+
+    const mgr = new ArchiveManager({ tempRoot: path.join(tmpDir, 'preview_mgr'), tools });
+    const hotFloatPath = path.join(tmpDir, 'hot_float_100%.wav');
+    fs.writeFileSync(hotFloatPath, floatWav);
+    const prev1 = await mgr.previewEntry('dummy', 'dummy', hotFloatPath);
+    expect(prev1.codec).toBe('wav');
+    expect(prev1.filePath).not.toBe(hotFloatPath);
+    const prev1Buf = fs.readFileSync(prev1.filePath);
+    const prev1Info = inspectWemBuffer(prev1Buf, prev1Buf.length);
+    expect(prev1Info.isValid).toBe(true);
+    expect(prev1Info.formatTag).toBe(1);
+    expect(prev1Info.bitsPerSample).toBe(16);
+    expect(Math.abs(prev1Buf.readInt16LE(44))).toBeLessThan(1000);
+
+    const wwiseNamedWavPath = path.join(tmpDir, 'wwise_pcm_named.wav');
+    fs.writeFileSync(wwiseNamedWavPath, buildWwisePcmWem(makePcmWav(2400, 660, 48000)));
+    const prev2 = await mgr.previewEntry('dummy', 'dummy', wwiseNamedWavPath);
+    const prev2Buf = fs.readFileSync(prev2.filePath);
+    const prev2Info = inspectWemBuffer(prev2Buf, prev2Buf.length);
+    expect(prev2Info.isValid).toBe(true);
+    expect(prev2Info.formatTag).toBe(1);
+    expect(prev2Info.bitsPerSample).toBe(16);
+
+    fs.writeFileSync(wwiseNamedWavPath, buildWwisePcmWem(makePcmWav(4800, 660, 48000)));
+    const prev3 = await mgr.previewEntry('dummy', 'dummy', wwiseNamedWavPath);
+    expect(prev3.filePath).not.toBe(prev2.filePath);
+  });
+
+  it('serves wwise-audio:// responses with valid 200, 206 byte ranges, 416 errors, and % paths', async () => {
+    const samplePath = path.join(tmpDir, 'track 100% test.wav');
+    const payload = Buffer.from('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'ascii');
+    fs.writeFileSync(samplePath, payload);
+
+    const url = `wwise-audio://play?path=${encodeURIComponent(samplePath)}&t=123`;
+    expect(resolveAudioProtocolPath(url)).toBe(samplePath);
+
+    expect(parseByteRange('bytes=0-9', payload.length)).toEqual({ start: 0, end: 9 });
+    expect(parseByteRange('bytes=10-', payload.length)).toEqual({
+      start: 10,
+      end: payload.length - 1,
+    });
+    expect(parseByteRange('bytes=-5', payload.length)).toEqual({
+      start: payload.length - 5,
+      end: payload.length - 1,
+    });
+    expect(parseByteRange('bytes=999-', payload.length)).toBe('unsatisfiable');
+
+    const fullRes = createAudioFileResponse(samplePath, null);
+    expect(fullRes.status).toBe(200);
+    expect(fullRes.headers.get('content-length')).toBe(String(payload.length));
+    expect(Buffer.from(await fullRes.arrayBuffer()).equals(payload)).toBe(true);
+
+    const partRes = createAudioFileResponse(samplePath, 'bytes=10-19');
+    expect(partRes.status).toBe(206);
+    expect(partRes.headers.get('content-range')).toBe(`bytes 10-19/${payload.length}`);
+    expect(partRes.headers.get('content-length')).toBe('10');
+    expect(Buffer.from(await partRes.arrayBuffer()).toString('ascii')).toBe('ABCDEFGHIJ');
+
+    const badRangeRes = createAudioFileResponse(samplePath, 'bytes=500-600');
+    expect(badRangeRes.status).toBe(416);
   });
 });

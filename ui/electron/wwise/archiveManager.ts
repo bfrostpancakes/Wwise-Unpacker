@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -21,6 +22,7 @@ import { repackPckFile } from './pckRepacker';
 import {
   decodeWemBytes,
   defaultWorkerConcurrency,
+  normalizeAudioFileToPcmWav,
   runWithConcurrency,
 } from './audioDecoder';
 import { encodeBatchToWem } from './wwiseCliEncoder';
@@ -186,28 +188,44 @@ export class ArchiveManager {
     overridePath: string | null = null
   ): Promise<PreviewResult> {
     if (overridePath && fs.existsSync(overridePath)) {
-      const ext = path.extname(overridePath).toLowerCase();
-      if (ext === '.wem') {
-        const cacheDir = path.join(this.tempRoot, 'preview');
-        const outWav = path.join(cacheDir, `override_${path.basename(overridePath)}.wav`);
-        await decodeWemBytes(
-          fs.readFileSync(overridePath),
-          'unknown',
-          'wav',
-          outWav,
-          this.tools,
-          path.join(this.tempRoot, 'tmp')
+      const stat = fs.statSync(overridePath);
+      const cacheKey = crypto
+        .createHash('sha1')
+        .update(`${overridePath}|${stat.size}|${stat.mtimeMs}|preview_v1`)
+        .digest('hex')
+        .slice(0, 16);
+      const cacheDir = path.join(this.tempRoot, 'preview', 'overrides');
+      const outWav = path.join(cacheDir, `override_${cacheKey}.wav`);
+
+      if (!fs.existsSync(outWav) || fs.statSync(outWav).size === 0) {
+        fs.mkdirSync(cacheDir, { recursive: true });
+        const tmpOut = path.join(
+          cacheDir,
+          `override_${cacheKey}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.tmp.wav`
         );
-        return {
-          url: `wwise-audio://play?path=${encodeURIComponent(outWav)}&t=${Date.now()}`,
-          filePath: outWav,
-          codec: 'wav',
-        };
+        try {
+          await normalizeAudioFileToPcmWav(
+            overridePath,
+            tmpOut,
+            this.tools,
+            path.join(this.tempRoot, 'tmp'),
+            { maxChannels: 2 }
+          );
+          fs.renameSync(tmpOut, outWav);
+        } catch (err) {
+          try {
+            if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
+          } catch {
+            // ignore
+          }
+          throw err;
+        }
       }
+
       return {
-        url: `wwise-audio://play?path=${encodeURIComponent(overridePath)}&t=${Date.now()}`,
-        filePath: overridePath,
-        codec: ext.replace(/^\./, ''),
+        url: `wwise-audio://play?path=${encodeURIComponent(outWav)}&t=${Date.now()}`,
+        filePath: outWav,
+        codec: 'wav',
       };
     }
 
@@ -221,7 +239,9 @@ export class ArchiveManager {
     const safeUid = sanitizeFileSegment(entryUid);
     const preferredFormat =
       entry.codec === 'vorbis' && !fs.existsSync(this.tools.vgmstreamCli) ? 'ogg' : 'wav';
-    const outPath = path.join(cacheDir, `${safeUid}.${preferredFormat}`);
+    const archiveStat = fs.existsSync(state.archive.path) ? fs.statSync(state.archive.path) : null;
+    const versionTag = archiveStat ? `_${archiveStat.size}_${Math.trunc(archiveStat.mtimeMs)}` : '';
+    const outPath = path.join(cacheDir, `${safeUid}${versionTag}.${preferredFormat}`);
 
     if (!fs.existsSync(outPath) || fs.statSync(outPath).size === 0) {
       const wemBytes = this.readEntryBytes(state.archive.path, src);

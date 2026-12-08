@@ -25,6 +25,7 @@ export const AudioPlayerBar: React.FC<AudioPlayerBarProps> = ({
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [volume, setVolume] = useState(0.85);
+  const [mediaError, setMediaError] = useState<string | null>(null);
 
   useEffect(() => {
     const audio = audioRef.current;
@@ -34,6 +35,7 @@ export const AudioPlayerBar: React.FC<AudioPlayerBarProps> = ({
 
   useEffect(() => {
     const audio = audioRef.current;
+    setMediaError(null);
     if (!audio || !previewUrl) {
       setPlaying(false);
       setCurrentTime(0);
@@ -67,6 +69,8 @@ export const AudioPlayerBar: React.FC<AudioPlayerBarProps> = ({
     }
   };
 
+  const activeError = error ?? mediaError;
+
   return (
     <footer className="player-bar">
       <audio
@@ -74,6 +78,17 @@ export const AudioPlayerBar: React.FC<AudioPlayerBarProps> = ({
         onTimeUpdate={() => setCurrentTime(audioRef.current?.currentTime ?? 0)}
         onLoadedMetadata={() => setDuration(audioRef.current?.duration ?? 0)}
         onEnded={() => setPlaying(false)}
+        onError={() => {
+          setPlaying(false);
+          const code = audioRef.current?.error?.code;
+          const detail =
+            code === 3
+              ? 'Audio decode failed'
+              : code === 4
+                ? 'Audio format not supported'
+                : 'Audio playback error';
+          setMediaError(detail);
+        }}
       />
 
       <div className="player-left">
@@ -97,8 +112,8 @@ export const AudioPlayerBar: React.FC<AudioPlayerBarProps> = ({
               <div className="player-sub">
                 {loading
                   ? 'Decoding audio preview...'
-                  : error
-                    ? `Preview error: ${error}`
+                  : activeError
+                    ? `Preview error: ${activeError}`
                     : `${entry.archiveName} • ${entry.sampleRate || '?'} Hz • ${entry.channels || '?'} ch`}
               </div>
             </>

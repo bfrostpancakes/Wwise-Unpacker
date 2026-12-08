@@ -4,6 +4,11 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { ExportFormat, WemCodec } from '../../shared/types';
 import { ResolvedTools } from './toolPaths';
+import {
+  isIeeeFloatWavHeader,
+  isWwiseStreamBuffer,
+  sanitizeFloatWavBuffer,
+} from './wemInspector';
 
 function execFileAsync(
   command: string,
@@ -168,6 +173,154 @@ export async function decodeWemBytes(
     await transcodeAudioWithFfmpeg(tmpWem, outputPath, format, tools);
   } finally {
     for (const f of [tmpWem, tmpWav, tmpOgg]) {
+      try {
+        if (fs.existsSync(f)) fs.unlinkSync(f);
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  }
+}
+
+function readHeaderPrefix(filePath: string, maxBytes = 8192): Buffer {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const stat = fs.fstatSync(fd);
+    const len = Math.min(maxBytes, stat.size);
+    if (len <= 0) return Buffer.alloc(0);
+    const buf = Buffer.alloc(len);
+    const read = fs.readSync(fd, buf, 0, len, 0);
+    return read === len ? buf : buf.subarray(0, read);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export interface NormalizeWavOptions {
+  sampleRate?: number;
+  maxChannels?: number;
+}
+
+async function runFfmpegNormalizeToPcmWav(
+  inputPath: string,
+  outputWavPath: string,
+  tools: ResolvedTools,
+  options?: NormalizeWavOptions
+): Promise<void> {
+  const args = [
+    '-y',
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-i',
+    inputPath,
+    '-vn',
+    '-map_metadata',
+    '-1',
+    '-fflags',
+    '+bitexact',
+  ];
+
+  if (options?.maxChannels === 2) {
+    args.push('-af', 'aformat=channel_layouts=mono|stereo');
+  } else if (options?.maxChannels === 1) {
+    args.push('-ac', '1');
+  }
+
+  args.push('-acodec', 'pcm_s16le');
+  if (options?.sampleRate) {
+    args.push('-ar', String(options.sampleRate));
+  }
+  args.push('-f', 'wav', outputWavPath);
+
+  await execFileAsync(tools.ffmpeg, args);
+}
+
+/**
+ * Decodes and normalizes any replacement audio file (.wav, .wem, .ogg, .mp3, .flac, etc.)
+ * into a clean, metadata-free 16-bit little-endian PCM WAV file.
+ *
+ * Handles:
+ * - Wwise streams saved with a `.wav` extension (e.g., Wwise IMA ADPCM 0x0002, Vorbis 0xFFFF,
+ *   Wwise 0xFFFE PCM, PTADPCM, Opus) via vgmstream-cli instead of letting Chromium/FFmpeg
+ *   misinterpret overloaded format tags as static noise.
+ * - Unnormalized or non-finite 32-bit/64-bit IEEE float WAVs (peaks > 1.0, NaN/Inf).
+ * - Non-standard WAV encodings, trailing metadata chunks, and multichannel downmixing.
+ */
+export async function normalizeAudioFileToPcmWav(
+  inputPath: string,
+  outputWavPath: string,
+  tools: ResolvedTools,
+  tempDir: string,
+  options?: NormalizeWavOptions
+): Promise<void> {
+  fs.mkdirSync(path.dirname(outputWavPath), { recursive: true });
+  fs.mkdirSync(tempDir, { recursive: true });
+
+  const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+  const cleanupFiles: string[] = [];
+
+  try {
+    const ext = path.extname(inputPath).toLowerCase();
+    const header = readHeaderPrefix(inputPath, 8192);
+    const wwiseCheck = isWwiseStreamBuffer(header, ext);
+
+    if (wwiseCheck.isWwise) {
+      const rawDecodedWav = path.join(tempDir, `${stamp}_wwise.wav`);
+      cleanupFiles.push(rawDecodedWav);
+
+      await decodeWemBytes(
+        fs.readFileSync(inputPath),
+        wwiseCheck.info.codec,
+        'wav',
+        rawDecodedWav,
+        tools,
+        tempDir
+      );
+
+      if (options?.sampleRate || options?.maxChannels) {
+        await runFfmpegNormalizeToPcmWav(rawDecodedWav, outputWavPath, tools, options);
+      } else {
+        fs.copyFileSync(rawDecodedWav, outputWavPath);
+      }
+      return;
+    }
+
+    let sourceForFfmpeg = inputPath;
+    if (isIeeeFloatWavHeader(header)) {
+      const sanitized = sanitizeFloatWavBuffer(fs.readFileSync(inputPath));
+      if (sanitized) {
+        const sanitizedWav = path.join(tempDir, `${stamp}_sanitized.wav`);
+        cleanupFiles.push(sanitizedWav);
+        fs.writeFileSync(sanitizedWav, sanitized);
+        sourceForFfmpeg = sanitizedWav;
+      }
+    }
+
+    try {
+      await runFfmpegNormalizeToPcmWav(sourceForFfmpeg, outputWavPath, tools, options);
+      return;
+    } catch (ffmpegErr) {
+      // Fallback to vgmstream-cli for proprietary game-audio WAV/stream codecs unsupported by FFmpeg
+      if (fs.existsSync(tools.vgmstreamCli)) {
+        const vgmWav = path.join(tempDir, `${stamp}_vgm.wav`);
+        cleanupFiles.push(vgmWav);
+        try {
+          await decodeViaVgmstream(inputPath, vgmWav, tools);
+          if (options?.sampleRate || options?.maxChannels) {
+            await runFfmpegNormalizeToPcmWav(vgmWav, outputWavPath, tools, options);
+          } else {
+            fs.copyFileSync(vgmWav, outputWavPath);
+          }
+          return;
+        } catch {
+          // Surface the original FFmpeg error if vgmstream also cannot decode it
+        }
+      }
+      throw ffmpegErr;
+    }
+  } finally {
+    for (const f of cleanupFiles) {
       try {
         if (fs.existsSync(f)) fs.unlinkSync(f);
       } catch {

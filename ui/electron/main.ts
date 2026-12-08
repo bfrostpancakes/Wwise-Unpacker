@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { app, BrowserWindow, dialog, ipcMain, protocol, shell } from 'electron';
+import { createAudioFileResponse, resolveAudioProtocolPath } from './audioProtocol';
 import { ArchiveManager } from './wwise/archiveManager';
 import { getToolStatus } from './wwise/toolPaths';
 import {
@@ -85,31 +86,8 @@ app.whenReady().then(() => {
   loadSettings();
 
   protocol.handle('wwise-audio', async (request) => {
-    const url = new URL(request.url);
-    const filePath = decodeURIComponent(url.searchParams.get('path') ?? '');
-    if (!filePath || !fs.existsSync(filePath)) {
-      return new Response('Audio file not found', { status: 404 });
-    }
-    const data = fs.readFileSync(filePath);
-    const ext = path.extname(filePath).toLowerCase();
-    const mime =
-      ext === '.wav'
-        ? 'audio/wav'
-        : ext === '.ogg'
-          ? 'audio/ogg'
-          : ext === '.mp3'
-            ? 'audio/mpeg'
-            : ext === '.flac'
-              ? 'audio/flac'
-              : 'application/octet-stream';
-    return new Response(data, {
-      status: 200,
-      headers: {
-        'Content-Type': mime,
-        'Content-Length': String(data.length),
-        'Accept-Ranges': 'bytes',
-      },
-    });
+    const filePath = resolveAudioProtocolPath(request.url);
+    return createAudioFileResponse(filePath, request.headers.get('range'));
   });
 
   const emitProgress = (evt: JobProgressEvent) => {
