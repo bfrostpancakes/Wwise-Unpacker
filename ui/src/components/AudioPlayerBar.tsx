@@ -1,0 +1,172 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Pause, Play, Volume2, RotateCcw } from 'lucide-react';
+import { AudioEntry } from '../../shared/types';
+import { codecLabel, formatDuration } from '../formatters';
+
+interface AudioPlayerBarProps {
+  entry: AudioEntry | null;
+  previewUrl: string | null;
+  previewSource: 'original' | 'replacement';
+  loading: boolean;
+  error: string | null;
+  onSwitchSource: (mode: 'original' | 'replacement') => void;
+}
+
+export const AudioPlayerBar: React.FC<AudioPlayerBarProps> = ({
+  entry,
+  previewUrl,
+  previewSource,
+  loading,
+  error,
+  onSwitchSource,
+}) => {
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const [playing, setPlaying] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [volume, setVolume] = useState(0.85);
+
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    audio.volume = volume;
+  }, [volume]);
+
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio || !previewUrl) {
+      setPlaying(false);
+      setCurrentTime(0);
+      setDuration(0);
+      return;
+    }
+    audio.src = previewUrl;
+    audio.currentTime = 0;
+    audio
+      .play()
+      .then(() => setPlaying(true))
+      .catch(() => setPlaying(false));
+  }, [previewUrl]);
+
+  const togglePlay = () => {
+    const audio = audioRef.current;
+    if (!audio || !previewUrl) return;
+    if (audio.paused) {
+      audio.play().then(() => setPlaying(true)).catch(() => {});
+    } else {
+      audio.pause();
+      setPlaying(false);
+    }
+  };
+
+  const handleSeek = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const val = Number(e.target.value);
+    if (audioRef.current) {
+      audioRef.current.currentTime = val;
+      setCurrentTime(val);
+    }
+  };
+
+  return (
+    <footer className="player-bar">
+      <audio
+        ref={audioRef}
+        onTimeUpdate={() => setCurrentTime(audioRef.current?.currentTime ?? 0)}
+        onLoadedMetadata={() => setDuration(audioRef.current?.duration ?? 0)}
+        onEnded={() => setPlaying(false)}
+      />
+
+      <div className="player-left">
+        <button
+          className="btn-icon-circle"
+          onClick={togglePlay}
+          disabled={!previewUrl || loading}
+          title={playing ? 'Pause' : 'Play'}
+        >
+          {playing ? <Pause size={16} /> : <Play size={16} />}
+        </button>
+
+        <div className="player-meta">
+          {entry ? (
+            <>
+              <div className="player-title">
+                <span className="mono">{entry.id}</span>
+                {entry.cueName && <span className="player-cue">~ {entry.cueName}</span>}
+                <span className={`badge badge-${entry.codec}`}>{codecLabel(entry.codec)}</span>
+              </div>
+              <div className="player-sub">
+                {loading
+                  ? 'Decoding audio preview...'
+                  : error
+                    ? `Preview error: ${error}`
+                    : `${entry.archiveName} • ${entry.sampleRate || '?'} Hz • ${entry.channels || '?'} ch`}
+              </div>
+            </>
+          ) : (
+            <div className="player-empty">
+              Click any track row&apos;s Play button to preview audio directly inside the archive.
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="player-center">
+        <span className="time-label">{formatDuration(currentTime)}</span>
+        <input
+          type="range"
+          className="seek-slider"
+          min={0}
+          max={duration || 1}
+          step={0.05}
+          value={Math.min(currentTime, duration || 1)}
+          onChange={handleSeek}
+          disabled={!previewUrl}
+        />
+        <span className="time-label">{formatDuration(duration || entry?.durationSec || null)}</span>
+      </div>
+
+      <div className="player-right">
+        {entry?.replacementPath && (
+          <div className="ab-toggle" title="Compare Original vs. Replacement Audio">
+            <button
+              className={previewSource === 'original' ? 'ab-btn active' : 'ab-btn'}
+              onClick={() => onSwitchSource('original')}
+            >
+              Original
+            </button>
+            <button
+              className={previewSource === 'replacement' ? 'ab-btn active-mod' : 'ab-btn'}
+              onClick={() => onSwitchSource('replacement')}
+            >
+              Replaced
+            </button>
+          </div>
+        )}
+        <Volume2 size={15} className="muted-icon" />
+        <input
+          type="range"
+          className="vol-slider"
+          min={0}
+          max={1}
+          step={0.02}
+          value={volume}
+          onChange={(e) => setVolume(Number(e.target.value))}
+        />
+        {previewUrl && (
+          <button
+            className="btn-ghost btn-xs"
+            title="Restart"
+            onClick={() => {
+              if (audioRef.current) {
+                audioRef.current.currentTime = 0;
+                audioRef.current.play().then(() => setPlaying(true)).catch(() => {});
+              }
+            }}
+          >
+            <RotateCcw size={13} />
+          </button>
+        )}
+      </div>
+    </footer>
+  );
+};
